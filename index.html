@@ -498,20 +498,213 @@ table[data-sid="cash"] td:first-child,table[data-sid="cash"] th:first-child{text
     engine: engine,
     // Contest sim (lineup builder). simWeight: Trust in sim when no projections file anchors a player (the rest goes to DK average or a
     // field projection). projSd: night-level projection error, lognormal. With a file loaded the sim share is 1 - file.projW; see autoSW in ui.js.
-    contest: { simWeight: 0.5, projSd: 0.10 },
+    // evalSims: size of the evaluation batch, the sims set aside to re-score picked lineups (a measurement size, not a model number).
+    contest: { simWeight: 0.5, projSd: 0.10, evalSims: 1000 },
     // Chance to play by listed status, and the questionable table (rows: missed 0, 1, 2+ of the team's recent games; columns: under 20, 20 to 30,
     // 30+ minutes a game). Used by the news reader and by the injury-report backtest.
     news: {
       pPlay: { OUT: 0, DOUBTFUL: 0.03, QUESTIONABLE: 0.55, GTD: 0.55, PROBABLE: 0.92, ACTIVE: 0.985 },
       qTab: [[0.38, 0.42, 0.56], [0.42, 0.64, 0.72], [0.42, 0.72, 0.78]]
     },
-    file: {}
+    // projKind: how a projection in the uploaded file is read (engine.js, level step).
+    //   'baseline' the number carries the ordinary risk of a healthy player not playing; a listed doubt is applied on top, in proportion.
+    //   'ifPlays'  the number assumes he plays for certain.   'all'  the number already includes his chance of sitting.
+    // One player can be read differently from the rest (news extProjKind).
+    file: { projKind: 'baseline' }
   };
   // Uploaded-file weights exist once, in the engine block. file.projW and file.minW are the same numbers under the names the app uses.
   Object.defineProperty(CFG.file, 'projW', { enumerable: true, get: function () { return engine.extProjW; } });
   Object.defineProperty(CFG.file, 'minW', { enumerable: true, get: function () { return engine.extMinW; } });
   root.NBAConfig = CFG;
   if (typeof module !== 'undefined' && module.exports) module.exports = CFG;
+})(typeof globalThis !== 'undefined' ? globalThis : (typeof self !== 'undefined' ? self : this));
+</script>
+<script id="solver-src">/* NBA DK Sim Lab: the one lineup solver and the one legality check.
+   engine.js (Optimal %, top lineups) and contest.js (pool, field, builder) both use NBASolver.make; neither keeps a solver of its own.
+   Every lineup that is scored or exported goes through NBASolver.check first, which shares no code with the solver.
+
+   A DraftKings classic lineup is legal when:
+     8 different players; they can be seated in PG SG SF PF C G F UTIL (each player has a mask of the slots he fits);
+     total salary within the cap; players from at least two games; every lock is in it and no excluded player is.
+
+   Checked against full enumeration in src/test_audit.js (sections 7 and 11): random small slates with zero and negative scores, locks and
+   exclusions, plus the adversarial cases from the 2026-11-28 audits. */
+(function (root) {
+  'use strict';
+  var SLOTS = ['PG', 'SG', 'SF', 'PF', 'C', 'G', 'F', 'UTIL'], BITS = [1, 2, 4, 8, 16, 32, 64, 128], CAP = 50000;
+  var SLOT = { PG: 1, SG: 2, SF: 4, PF: 8, C: 16, G: 32, F: 64, UTIL: 128 };
+
+  // Slot mask from DraftKings position text ("PG/SG", "C", "SF/PF/F" ...). G, F and UTIL follow from the base positions.
+  function maskOf(pos, rosterPos) {
+    var m = 0, parts = String(rosterPos || pos || '').toUpperCase().split(/[^A-Z]+/);
+    for (var i = 0; i < parts.length; i++) if (SLOT[parts[i]]) m |= SLOT[parts[i]];
+    if (m & 3) m |= 32; if (m & 12) m |= 64;
+    if (m) m |= 128;
+    return m;
+  }
+
+  // Can the first k masks in el be seated in k different slots?
+  function canFill(el, k) {
+    function go(i, used) {
+      if (i === k) return true;
+      var e = el[i] & ~used;
+      while (e) { var b = e & -e; if (go(i + 1, used | b)) return true; e ^= b; }
+      return false;
+    }
+    return go(0, 0);
+  }
+
+  // Seat 8 players: returns the indices in slot order PG SG SF PF C G F UTIL, or null when they cannot be seated.
+  function seat(elig, idx) {
+    var out = new Array(8), used = new Array(idx.length);
+    function go(s) {
+      if (s === 8) return true;
+      for (var j = 0; j < idx.length; j++) {
+        if (used[j] || !(elig[idx[j]] & BITS[s])) continue;
+        used[j] = true; out[s] = idx[j];
+        if (go(s + 1)) return true;
+        used[j] = false;
+      }
+      return false;
+    }
+    return idx.length === 8 && go(0) ? out : null;
+  }
+
+  /* Exact best legal lineup.
+     make(n, sal, elig, gIdx, cap) returns solve(v, locks, excl):
+       v      value per player; any finite number, zero and negative included (a legal lineup can need a zero for his salary or his game).
+              A player whose value is not a finite number is left out.
+       locks  array of player indices that must be in the lineup (optional). A lock is in whatever his value is.
+       excl   array-like of 0/1 per player, 1 = may not be used (optional). A locked player who is also excluded makes the problem infeasible.
+     Returns 8 indices (locks first), or null when no legal lineup exists. Highest total value; ties go to the first one found.
+
+     Method: dominance pruning, then branch and bound over candidates sorted by value.
+     Pruning rule. With r open spots, drop player a when r or more others each score at least as much, cost no more and fit every slot he fits,
+     because any lineup holding a then has one of them free to swap in at no loss. The swap must also keep the lineup on two games. That is
+     safe when one of those players is in a's own game or when they come from two or more games; r players all from one other game are not
+     enough (a can be the only way to bring a second game into a lineup otherwise built from that game). */
+  function make(n, sal, elig, gIdx, cap) {
+    cap = cap > 0 ? cap : CAP;
+    var cand = new Int32Array(n), keep = new Int32Array(n), cf = new Float64Array(n), cs = new Float64Array(n), ce = new Int32Array(n), cg = new Int32Array(n), ci = new Int32Array(n);
+    var Pre = new Float64Array(n + 1), sufMin = new Float64Array(n + 1), pick = new Int32Array(8), el = new Int32Array(8), bestSet = new Int32Array(8), isLock = new Uint8Array(n);
+    var nG = 0, i0; for (i0 = 0; i0 < n; i0++) if (gIdx[i0] + 1 > nG) nG = gIdx[i0] + 1;
+    var gcnt = new Int32Array(nG + 1), ordBuf = [];
+    return function solve(v, locks, excl) {
+      var nl = locks ? locks.length : 0, sal0 = 0, fp0 = 0, ng0 = 0, i, j, ok = nl <= 8;
+      gcnt.fill(0);
+      for (i = 0; i < nl && ok; i++) {
+        var L = locks[i];
+        if (!(L >= 0 && L < n) || isLock[L] || (excl && excl[L])) { ok = false; break; }
+        el[i] = elig[L]; sal0 += sal[L]; fp0 += v[L] === v[L] && isFinite(v[L]) ? v[L] : 0; if (!gcnt[gIdx[L]]++) ng0++; isLock[L] = 1;
+      }
+      var res = null;
+      if (ok && sal0 <= cap && canFill(el, nl)) {
+        var r = 8 - nl, m = 0;
+        for (i = 0; i < n; i++) if (isFinite(v[i]) && !isLock[i] && !(excl && excl[i])) cand[m++] = i;
+        if (m >= r) {
+          var mk = 0;
+          for (i = 0; i < m; i++) {
+            var a = cand[i], fa = v[a], dom = 0, dg = -1, okG = false;
+            for (j = 0; j < m && !(dom >= r && okG); j++) {
+              if (j === i) continue;
+              var b = cand[j], fb = v[b];
+              if ((fb > fa || (fb === fa && j < i)) && sal[b] <= sal[a] && (elig[b] & elig[a]) === elig[a]) { dom++; if (gIdx[b] === gIdx[a] || (dg >= 0 && gIdx[b] !== dg)) okG = true; if (dg < 0) dg = gIdx[b]; }
+            }
+            if (!(r > 0 && dom >= r && okG)) keep[mk++] = a;
+          }
+          ordBuf.length = mk; for (i = 0; i < mk; i++) ordBuf[i] = keep[i];
+          ordBuf.sort(function (x, y) { return v[y] - v[x] || x - y; });
+          for (i = 0; i < mk; i++) { var q = ordBuf[i]; ci[i] = q; cf[i] = v[q]; cs[i] = sal[q]; ce[i] = elig[q]; cg[i] = gIdx[q]; }
+          Pre[0] = 0; for (i = 0; i < mk; i++) Pre[i + 1] = Pre[i] + cf[i];
+          sufMin[mk] = Infinity; for (i = mk - 1; i >= 0; i--) sufMin[i] = Math.min(cs[i], sufMin[i + 1]);
+          var best = -Infinity, found = false;
+          var dfs = function (jj, k, s, fp, ng) {
+            if (k === 8) { if (ng >= 2 && (!found || fp > best)) { best = fp; found = true; for (var t = nl; t < 8; t++) bestSet[t] = pick[t]; } return; }
+            var rr = 8 - k;
+            for (var ii = jj; ii <= mk - rr; ii++) {
+              if (found && fp + Pre[ii + rr] - Pre[ii] <= best) break;   // the next rr candidates are the most that can still be added
+              // cheapest way to finish from here. rr > 1 guard: with one spot left there is nothing after this pick, and 0 x Infinity is NaN
+              // at the last candidate, which made the test pass for a lineup over the cap.
+              if (s + cs[ii] + (rr > 1 ? (rr - 1) * sufMin[ii + 1] : 0) > cap) continue;
+              el[k] = ce[ii];
+              if (!canFill(el, k + 1)) continue;
+              pick[k] = ii;
+              var gg = cg[ii], nw = gcnt[gg] ? 0 : 1; gcnt[gg]++;
+              dfs(ii + 1, k + 1, s + cs[ii], fp + cf[ii], ng + nw);
+              gcnt[gg]--;
+            }
+          };
+          if (r === 0) { if (ng0 >= 2) found = true; }
+          else dfs(0, nl, sal0, fp0, ng0);
+          if (found) { res = []; for (i = 0; i < nl; i++) res.push(locks[i]); for (i = nl; i < 8; i++) res.push(ci[bestSet[i]]); }
+        }
+      }
+      for (i = 0; i < nl; i++) { var L2 = locks[i]; if (L2 >= 0 && L2 < n) isLock[L2] = 0; }
+      return res;
+    };
+  }
+
+  /* Legality check. Written separately from the solver on purpose: no shared helper, a different seating method (augmenting paths), plain loops.
+     check(idx, sal, elig, gIdx, cap, opts) -> { ok, why, salary, games }
+       idx   the lineup: 8 player indices, any order
+       opts  { locks: [indices that must be present], excl: 0/1 per player, slots: true when idx is already in slot order PG SG SF PF C G F UTIL
+               and each player must fit the slot he is listed in } */
+  function check(idx, sal, elig, gIdx, cap, opts) {
+    cap = cap > 0 ? cap : CAP; opts = opts || {};
+    var n = sal.length, out = { ok: false, why: '', salary: 0, games: 0 }, i, j;
+    if (!idx || idx.length !== 8) { out.why = 'not 8 players'; return out; }
+    var seen = {}, total = 0, games = {}, ng = 0;
+    for (i = 0; i < 8; i++) {
+      var p = idx[i];
+      if (typeof p !== 'number' || p !== Math.floor(p) || p < 0 || p >= n) { out.why = 'unknown player'; return out; }
+      if (seen[p]) { out.why = 'same player twice'; return out; }
+      seen[p] = 1;
+      if (!(sal[p] > 0) || !isFinite(sal[p])) { out.why = 'player without a salary'; return out; }
+      total += sal[p];
+      if (opts.excl && opts.excl[p]) { out.why = 'excluded player'; return out; }
+      var g = gIdx[p]; if (!games['g' + g]) { games['g' + g] = 1; ng++; }
+    }
+    out.salary = total; out.games = ng;
+    if (total > cap) { out.why = 'over the salary cap'; return out; }
+    if (ng < 2) { out.why = 'all from one game'; return out; }
+    if (opts.locks) for (i = 0; i < opts.locks.length; i++) if (!seen[opts.locks[i]]) { out.why = 'locked player missing'; return out; }
+    if (opts.slots) { for (i = 0; i < 8; i++) if (!(elig[idx[i]] & BITS[i])) { out.why = 'player in a slot he cannot fill'; return out; } out.ok = true; return out; }
+    // seating by augmenting paths: slotOf[s] = position in idx seated at slot s
+    var slotOf = [-1, -1, -1, -1, -1, -1, -1, -1];
+    function place(pi, visited) {
+      for (var s = 0; s < 8; s++) {
+        if (!(elig[idx[pi]] & BITS[s]) || visited[s]) continue;
+        visited[s] = true;
+        if (slotOf[s] < 0 || place(slotOf[s], visited)) { slotOf[s] = pi; return true; }
+      }
+      return false;
+    }
+    for (j = 0; j < 8; j++) if (!place(j, [false, false, false, false, false, false, false, false])) { out.why = 'positions cannot be seated'; return out; }
+    out.ok = true; return out;
+  }
+
+  /* The same check for lineups given as DraftKings ids, against a list of slate rows {id or dkId, salary, elig (mask) or pos / rosterPos, g or gameKey}.
+     Used where lineups leave the lab (CSV exports) and where they come back in. */
+  function checkIds(ids, rows, cap, opts) {
+    opts = opts || {};
+    var ix = {}, sal = [], elig = [], gIdx = [], gk = {}, ng = 0, i;
+    for (i = 0; i < rows.length; i++) {
+      var r = rows[i], id = String(r.dkId != null ? r.dkId : r.id);
+      ix[id] = i; sal.push(+r.salary);
+      elig.push(typeof r.elig === 'number' ? r.elig : (r.elig && r.elig.join ? maskOf(r.elig.join('/')) : maskOf(r.pos, r.rosterPos)));
+      var key = r.gameKey != null ? 'k' + r.gameKey : 'g' + r.g; if (gk[key] == null) gk[key] = ng++; gIdx.push(gk[key]);
+    }
+    var idx = []; if (!ids || ids.length !== 8) return { ok: false, why: 'not 8 players', salary: 0, games: 0 };
+    for (i = 0; i < 8; i++) { var k = ix[String(ids[i])]; if (k == null) return { ok: false, why: 'unknown player', salary: 0, games: 0 }; idx.push(k); }
+    var o2 = { slots: !!opts.slots };
+    if (opts.locks) { o2.locks = []; for (i = 0; i < opts.locks.length; i++) { var kl = ix[String(opts.locks[i])]; if (kl == null) return { ok: false, why: 'locked player missing', salary: 0, games: 0 }; o2.locks.push(kl); } }
+    if (opts.excl) { o2.excl = new Uint8Array(rows.length); for (i = 0; i < opts.excl.length; i++) { var ke = ix[String(opts.excl[i])]; if (ke != null) o2.excl[ke] = 1; } }
+    return check(idx, sal, elig, gIdx, cap, o2);
+  }
+
+  var API = { SLOTS: SLOTS, BITS: BITS, SLOT: SLOT, CAP: CAP, maskOf: maskOf, canFill: canFill, seat: seat, make: make, check: check, checkIds: checkIds };
+  root.NBASolver = API;
+  if (typeof module !== 'undefined' && module.exports) module.exports = API;
 })(typeof globalThis !== 'undefined' ? globalThis : (typeof self !== 'undefined' ? self : this));
 </script>
 <script>var HYPARQUET=(()=>{var We=Object.defineProperty;var Nn=Object.getOwnPropertyDescriptor;var On=Object.getOwnPropertyNames;var Pn=Object.prototype.hasOwnProperty;var Un=(e,t)=>{for(var n in t)We(e,n,{get:t[n],enumerable:!0})},Mn=(e,t,n,r)=>{if(t&&typeof t=="object"||typeof t=="function")for(let i of On(t))!Pn.call(e,i)&&i!==n&&We(e,i,{get:()=>t[i],enumerable:!(r=Nn(t,i))||r.enumerable});return e};var Dn=e=>Mn(We({},"__esModule",{value:!0}),e);var Zr={};Un(Zr,{columns:()=>Hr,numRows:()=>Wr,read:()=>Vr});var He=["BOOLEAN","INT32","INT64","INT96","FLOAT","DOUBLE","BYTE_ARRAY","FIXED_LEN_BYTE_ARRAY"],z=["PLAIN","GROUP_VAR_INT","PLAIN_DICTIONARY","RLE","BIT_PACKED","DELTA_BINARY_PACKED","DELTA_LENGTH_BYTE_ARRAY","DELTA_BYTE_ARRAY","RLE_DICTIONARY","BYTE_STREAM_SPLIT","ALP"],Tt=["REQUIRED","OPTIONAL","REPEATED"],Lt=["UTF8","MAP","MAP_KEY_VALUE","LIST","ENUM","DECIMAL","DATE","TIME_MILLIS","TIME_MICROS","TIMESTAMP_MILLIS","TIMESTAMP_MICROS","UINT_8","UINT_16","UINT_32","UINT_64","INT_8","INT_16","INT_32","INT_64","JSON","BSON","INTERVAL"],Rt=["UNCOMPRESSED","SNAPPY","GZIP","LZO","BROTLI","LZ4","ZSTD","LZ4_RAW"],Se=["DATA_PAGE","INDEX_PAGE","DICTIONARY_PAGE","DATA_PAGE_V2"],Bt=["UNORDERED","ASCENDING","DESCENDING"],St=["SPHERICAL","VINCENTY","THOMAS","ANDOYER","KARNEY"];function Oe(e){let t=Ne(e);if(t.type===1)return{type:"Point",coordinates:Ze(e,t)};if(t.type===2)return{type:"LineString",coordinates:Ke(e,t)};if(t.type===3)return{type:"Polygon",coordinates:Nt(e,t)};if(t.type===4){let n=[];for(let r=0;r<t.count;r++)n.push(Ze(e,Ne(e)));return{type:"MultiPoint",coordinates:n}}else if(t.type===5){let n=[];for(let r=0;r<t.count;r++)n.push(Ke(e,Ne(e)));return{type:"MultiLineString",coordinates:n}}else if(t.type===6){let n=[];for(let r=0;r<t.count;r++)n.push(Nt(e,Ne(e)));return{type:"MultiPolygon",coordinates:n}}else if(t.type===7){let n=[];for(let r=0;r<t.count;r++)n.push(Oe(e));return{type:"GeometryCollection",geometries:n}}else throw new Error(`Unsupported geometry type: ${t.type}`)}function Ne(e){let{view:t}=e,n=t.getUint8(e.offset++)===1,r=t.getUint32(e.offset,n);e.offset+=4;let i=r%1e3,o=Math.floor(r/1e3),f=0;i>1&&i<=7&&(f=t.getUint32(e.offset,n),e.offset+=4);let s=2;return o&&s++,o===3&&s++,{littleEndian:n,type:i,dim:s,count:f}}function Ze(e,t){let n=[];for(let r=0;r<t.dim;r++){let i=e.view.getFloat64(e.offset,t.littleEndian);e.offset+=8,n.push(i)}return n}function Ke(e,t){let n=[];for(let r=0;r<t.count;r++)n.push(Ze(e,t));return n}function Nt(e,t){let{view:n}=e,r=[];for(let i=0;i<t.count;i++){let o=n.getUint32(e.offset,t.littleEndian);e.offset+=4,r.push(Ke(e,{...t,count:o}))}return r}var Ot=new TextDecoder,V={timestampFromMilliseconds(e){return new Date(Number(e))},timestampFromMicroseconds(e){return new Date(Number(e/1000n))},timestampFromNanoseconds(e){return new Date(Number(e/1000000n))},dateFromDays(e){return new Date(e*864e5)},stringFromBytes(e){return e&&Ot.decode(e)},jsonFromBytes(e){return e&&JSON.parse(Ot.decode(e))},geometryFromBytes(e){return e&&Oe({view:new DataView(e.buffer,e.byteOffset,e.byteLength),offset:0})},geographyFromBytes(e){return e&&Oe({view:new DataView(e.buffer,e.byteOffset,e.byteLength),offset:0})},uuidFromBytes(e){if(!e)return;let t=Array.from(e,n=>n.toString(16).padStart(2,"0")).join("");return t.slice(0,8)+"-"+t.slice(8,12)+"-"+t.slice(12,16)+"-"+t.slice(16,20)+"-"+t.slice(20,32)}};function Je(e,t,n,r){if(t&&n.endsWith("_DICTIONARY")){let i=e;e instanceof Uint8Array&&!(t instanceof Uint8Array)&&(i=new t.constructor(e.length));for(let o=0;o<e.length;o++)i[o]=t[e[o]];return i}else return Qe(e,r)}function Qe(e,t){let{element:n,parsers:r,utf8:i=!0,schemaPath:o}=t,{type:f,converted_type:s,logical_type:l}=n,u=n.repetition_type!=="REQUIRED";if(f==="BYTE_ARRAY"&&n.name==="inline"&&o?.at(-2)?.element.logical_type?.type==="FILE"||o?.some(a=>a.element.logical_type?.type==="VARIANT")&&f==="BYTE_ARRAY"&&s!=="UTF8"&&l?.type!=="STRING")return e;if(s==="DECIMAL"){let a=n.scale||0,d=10**a,p=new Array(e.length);for(let m=0;m<p.length;m++)e[m]instanceof Uint8Array?p[m]=a>308?ge(e[m])*10**-a:ge(e[m])/d:p[m]=Number(e[m])/d;return p}if(!s&&f==="INT96")return Array.from(e).map(a=>r.timestampFromNanoseconds($n(a)));if(s==="DATE")return Array.from(e).map(a=>r.dateFromDays(a));if(s==="TIMESTAMP_MILLIS")return Array.from(e).map(a=>r.timestampFromMilliseconds(a));if(s==="TIMESTAMP_MICROS")return Array.from(e).map(a=>r.timestampFromMicroseconds(a));if(s==="JSON")return e.map(a=>r.jsonFromBytes(a));if(s==="BSON")throw new Error("parquet bson not supported");if(s==="INTERVAL")throw new Error("parquet interval not supported");if(l?.type==="GEOMETRY")return e.map(a=>r.geometryFromBytes(a));if(l?.type==="GEOGRAPHY")return e.map(a=>r.geographyFromBytes(a));if(l?.type==="UUID")return e.map(a=>r.uuidFromBytes(a));if(s==="UTF8"||l?.type==="STRING"||i&&f==="BYTE_ARRAY")return e.map(a=>r.stringFromBytes(a));if(s==="UINT_64"||l?.type==="INTEGER"&&l.bitWidth===64&&!l.isSigned){if(e instanceof BigInt64Array)return new BigUint64Array(e.buffer,e.byteOffset,e.length);let a=u?new Array(e.length):new BigUint64Array(e.length);for(let d=0;d<a.length;d++)a[d]=e[d];return a}if(s==="UINT_32"||l?.type==="INTEGER"&&l.bitWidth===32&&!l.isSigned){if(e instanceof Int32Array)return new Uint32Array(e.buffer,e.byteOffset,e.length);let a=u?new Array(e.length):new Uint32Array(e.length);for(let d=0;d<a.length;d++)a[d]=e[d]<0?4294967296+e[d]:e[d];return a}if(l?.type==="FLOAT16")return Array.from(e).map(Xe);if(l?.type==="TIMESTAMP"){let{unit:a}=l,d=r.timestampFromMilliseconds;a==="MICROS"&&(d=r.timestampFromMicroseconds),a==="NANOS"&&(d=r.timestampFromNanoseconds);let p=new Array(e.length);for(let m=0;m<p.length;m++)p[m]=d(e[m]);return p}return e}function ge(e){if(!e.length)return 0;let t=0n;for(let r of e)t=t*256n+BigInt(r);let n=e.length*8;return t>=2n**BigInt(n-1)&&(t-=2n**BigInt(n)),Number(t)}function $n(e){let t=(e>>64n)-2440588n,n=e&0xffffffffffffffffn;return t*86400000000000n+n}function Xe(e){if(!e)return;let t=e[1]<<8|e[0],n=t>>15?-1:1,r=t>>10&31,i=t&1023;return r===0?n*2**-14*(i/1024):r===31?i?NaN:n*(1/0):n*2**(r-15)*(1+i/1024)}function Pt(e,t,n){let r=e[t],i=[],o=1;if(r.num_children)for(;i.length<r.num_children;){let f=e[t+o],s=Pt(e,t+o,[...n,f.name]);o+=s.count,i.push(s)}return{count:o,element:r,children:i,path:n}}function Ut(e,t){return et(Pt(e,0,[]),t)}function et(e,t){let n=[e];for(let r of t){let i=e.children.find(o=>o.element.name===r);if(!i)throw new Error(`parquet schema element not found: ${t}`);n.push(i),e=i}return n}function Pe(e){let t=[];function n(r){if(r.children.length)for(let i of r.children)n(i);else t.push(r.path.join("."))}return n(e),t}function tt(e){let t=0;for(let{element:n}of e)n.repetition_type==="REPEATED"&&t++;return t}function _e(e){let t=0;for(let{element:n}of e.slice(1))n.repetition_type!=="REQUIRED"&&t++;return t}function Mt(e){if(!e||e.element.converted_type!=="LIST"||e.children.length>1)return!1;let t=e.children[0];return!(t.children.length>1||t.element.repetition_type!=="REPEATED")}function Dt(e){if(!e||e.element.converted_type!=="MAP"||e.children.length>1)return!1;let t=e.children[0];return!(t.children.length!==2||t.element.repetition_type!=="REPEATED"||t.children.find(i=>i.element.name==="key")?.element.repetition_type==="REPEATED"||t.children.find(i=>i.element.name==="value")?.element.repetition_type==="REPEATED")}function nt(e){if(e.length!==2)return!1;let[,t]=e;return!(t.element.repetition_type==="REPEATED"||t.children.length)}function Y(e){let t={},n=0;for(;;){if(e.offset>=e.view.byteLength)throw new Error("thrift struct ended without STOP");let r=e.view.getUint8(e.offset++),i=r&15;if(i===0)break;let o=r>>4;n=o?n+o:Ue(e),t[`field_${n}`]=rt(e,i)}return t}function rt(e,t){switch(t){case 1:return!0;case 2:return!1;case 3:return e.view.getInt8(e.offset++);case 4:case 5:return Ue(e);case 6:return Me(e);case 7:{let n=e.view.getFloat64(e.offset,!0);return e.offset+=8,n}case 8:{let n=D(e);if(e.offset+n>e.view.byteLength)throw new Error(`thrift binary length ${n} exceeds remaining ${e.view.byteLength-e.offset} bytes`);let r=new Uint8Array(e.view.buffer,e.view.byteOffset+e.offset,n);return e.offset+=n,r}case 9:{let n=e.view.getUint8(e.offset++),r=n&15,i=n>>4;i===15&&(i=D(e));let o=r===1||r===2,f=new Array(i);for(let s=0;s<i;s++)f[s]=o?rt(e,3)===1:rt(e,r);return f}case 12:return Y(e);default:throw new Error(`thrift unhandled type: ${t}`)}}function D(e){let t=0,n=0;for(;;){let r=e.view.getUint8(e.offset++);if(t|=(r&127)<<n,!(r&128))return t;n+=7}}function Fn(e){let t=0n,n=0n;for(;;){let r=e.view.getUint8(e.offset++);if(t|=BigInt(r&127)<<n,!(r&128))return t;n+=7n}}function Ue(e){let t=D(e);return t>>>1^-(t&1)}function Me(e){let t=Fn(e);return t>>1n^-(t&1n)}function $t(e,t){let n=new Map,r=t?.find(({key:o})=>o==="geo")?.value,i=(r&&JSON.parse(r)?.columns)??{};for(let[o,f]of Object.entries(i)){if(f.encoding!=="WKB")continue;let s=f.edges==="spherical"?"GEOGRAPHY":"GEOMETRY",l=f.crs?.id??f.crs?.ids?.[0],u=l?`${l.authority}:${l.code.toString()}`:void 0;n.set(o,{type:s,crs:u})}for(let o=1;o<e.length;o++){let{logical_type:f,name:s,num_children:l,type:u}=e[o];if(l){o+=l;continue}u==="BYTE_ARRAY"&&!f&&(e[o].logical_type=n.get(s))}}var Cn=1<<19,qn=new TextDecoder;function G(e){return e&&qn.decode(e)}async function ye(e,{parsers:t,initialFetchSize:n=Cn,geoparquet:r=!0}={}){if(!e||!(e.byteLength>=0))throw new Error("parquet expected AsyncBuffer");let i=Math.max(0,e.byteLength-n),o=await e.slice(i,e.byteLength),f=new DataView(o);if(f.getUint32(o.byteLength-4,!0)!==827474256)throw new Error("parquet file invalid (footer != PAR1)");let s=f.getUint32(o.byteLength-8,!0);if(s>e.byteLength-8)throw new Error(`parquet metadata length ${s} exceeds available buffer ${e.byteLength-8}`);if(s+8>n){let l=e.byteLength-s-8,u=await e.slice(l,i),c=new ArrayBuffer(s+8),a=new Uint8Array(c);return a.set(new Uint8Array(u)),a.set(new Uint8Array(o),i-l),te(c,{parsers:t,geoparquet:r})}else return te(o,{parsers:t,geoparquet:r})}function te(e,{parsers:t,geoparquet:n=!0}={}){let r;if(e instanceof ArrayBuffer)r=new DataView(e);else if(e instanceof Uint8Array)r=new DataView(e.buffer,e.byteOffset,e.byteLength);else throw new Error("parquet expected ArrayBuffer or Uint8Array");let i={...V,...t};if(r.byteLength<8)throw new Error("parquet file is too short");if(r.getUint32(r.byteLength-4,!0)!==827474256)throw new Error("parquet file invalid (footer != PAR1)");let o=r.byteLength-8,f=r.getUint32(o,!0);if(f>r.byteLength-8)throw new Error(`parquet metadata length ${f} exceeds available buffer ${r.byteLength-8}`);let s=o-f,u=Y({view:r,offset:s}),c=u.field_1,a=u.field_2.map(_=>({type:He[_.field_1],type_length:_.field_2,repetition_type:Tt[_.field_3],name:G(_.field_4),num_children:_.field_5,converted_type:Lt[_.field_6],scale:_.field_7,precision:_.field_8,field_id:_.field_9,logical_type:kn(_.field_10)})),d=a.filter(_=>_.type),p=u.field_3,m=u.field_4.map(_=>({columns:_.field_1.map((g,w)=>({file_path:G(g.field_1),file_offset:g.field_2,meta_data:g.field_3&&{type:He[g.field_3.field_1],encodings:g.field_3.field_2?.map(E=>z[E]),path_in_schema:g.field_3.field_3.map(G),codec:Rt[g.field_3.field_4],num_values:g.field_3.field_5,total_uncompressed_size:g.field_3.field_6,total_compressed_size:g.field_3.field_7,key_value_metadata:g.field_3.field_8?.map(E=>({key:G(E.field_1),value:G(E.field_2)})),data_page_offset:g.field_3.field_9,index_page_offset:g.field_3.field_10,dictionary_page_offset:g.field_3.field_11,statistics:Yn(g.field_3.field_12,d[w],i),encoding_stats:g.field_3.field_13?.map(E=>({page_type:Se[E.field_1],encoding:z[E.field_2],count:E.field_3})),bloom_filter_offset:g.field_3.field_14,bloom_filter_length:g.field_3.field_15,size_statistics:g.field_3.field_16&&{unencoded_byte_array_data_bytes:g.field_3.field_16.field_1,repetition_level_histogram:g.field_3.field_16.field_2,definition_level_histogram:g.field_3.field_16.field_3},geospatial_statistics:g.field_3.field_17&&{bbox:g.field_3.field_17.field_1&&{xmin:g.field_3.field_17.field_1.field_1,xmax:g.field_3.field_17.field_1.field_2,ymin:g.field_3.field_17.field_1.field_3,ymax:g.field_3.field_17.field_1.field_4,zmin:g.field_3.field_17.field_1.field_5,zmax:g.field_3.field_17.field_1.field_6,mmin:g.field_3.field_17.field_1.field_7,mmax:g.field_3.field_17.field_1.field_8},geospatial_types:g.field_3.field_17.field_2}},offset_index_offset:g.field_4,offset_index_length:g.field_5,column_index_offset:g.field_6,column_index_length:g.field_7,crypto_metadata:g.field_8,encrypted_column_metadata:g.field_9})),total_byte_size:_.field_2,num_rows:_.field_3,sorting_columns:_.field_4?.map(g=>({column_idx:g.field_1,descending:g.field_2,nulls_first:g.field_3})),file_offset:_.field_5,total_compressed_size:_.field_6,ordinal:_.field_7})),h=u.field_5?.map(_=>({key:G(_.field_1),value:G(_.field_2)})),y=G(u.field_6);return n&&$t(a,h),{version:c,schema:a,num_rows:p,row_groups:m,key_value_metadata:h,created_by:y,metadata_length:f}}function C({schema:e}){return Ut(e,[])[0]}function kn(e){return e?.field_1?{type:"STRING"}:e?.field_2?{type:"MAP"}:e?.field_3?{type:"LIST"}:e?.field_4?{type:"ENUM"}:e?.field_5?{type:"DECIMAL",scale:e.field_5.field_1,precision:e.field_5.field_2}:e?.field_6?{type:"DATE"}:e?.field_7?{type:"TIME",isAdjustedToUTC:e.field_7.field_1,unit:Ft(e.field_7.field_2)}:e?.field_8?{type:"TIMESTAMP",isAdjustedToUTC:e.field_8.field_1,unit:Ft(e.field_8.field_2)}:e?.field_10?{type:"INTEGER",bitWidth:e.field_10.field_1,isSigned:e.field_10.field_2}:e?.field_11?{type:"NULL"}:e?.field_12?{type:"JSON"}:e?.field_13?{type:"BSON"}:e?.field_14?{type:"UUID"}:e?.field_15?{type:"FLOAT16"}:e?.field_16?{type:"VARIANT",specification_version:e.field_16.field_1}:e?.field_17?{type:"GEOMETRY",crs:G(e.field_17.field_1)}:e?.field_18?{type:"GEOGRAPHY",crs:G(e.field_18.field_1),algorithm:St[e.field_18.field_2]}:e?.field_19?{type:"FILE"}:e}function Ft(e){if(e.field_1)return"MILLIS";if(e.field_2)return"MICROS";if(e.field_3)return"NANOS";throw new Error("parquet time unit required")}function Yn(e,t,n){return e&&{max:ee(e.field_1,t,n),min:ee(e.field_2,t,n),null_count:e.field_3,distinct_count:e.field_4,max_value:ee(e.field_5,t,n),min_value:ee(e.field_6,t,n),is_max_value_exact:e.field_7,is_min_value_exact:e.field_8}}function ee(e,t,n){let{type:r,converted_type:i,logical_type:o}=t;if(e===void 0)return e;if(r==="BOOLEAN")return e[0]===1;if(r==="BYTE_ARRAY")return n.stringFromBytes(e);let f=new DataView(e.buffer,e.byteOffset,e.byteLength);if(r==="FLOAT"&&f.byteLength===4)return f.getFloat32(0,!0);if(r==="DOUBLE"&&f.byteLength===8)return f.getFloat64(0,!0);if(r==="INT32"&&i==="DECIMAL"&&f.byteLength===4)return f.getInt32(0,!0)/10**(t.scale||0);if(r==="INT64"&&i==="DECIMAL"&&f.byteLength===8)return Number(f.getBigInt64(0,!0))/10**(t.scale||0);if(r==="INT32"&&i==="DATE")return n.dateFromDays(f.getInt32(0,!0));if(r==="INT64"&&i==="TIMESTAMP_MILLIS")return n.timestampFromMilliseconds(f.getBigInt64(0,!0));if(r==="INT64"&&i==="TIMESTAMP_MICROS")return n.timestampFromMicroseconds(f.getBigInt64(0,!0));if(r==="INT64"&&o?.type==="TIMESTAMP"&&o?.unit==="NANOS")return n.timestampFromNanoseconds(f.getBigInt64(0,!0));if(r==="INT64"&&o?.type==="TIMESTAMP"&&o?.unit==="MICROS")return n.timestampFromMicroseconds(f.getBigInt64(0,!0));if(r==="INT64"&&o?.type==="TIMESTAMP")return n.timestampFromMilliseconds(f.getBigInt64(0,!0));let s=i?.startsWith("UINT_")||o?.type==="INTEGER"&&!o.isSigned;if(r==="INT32"&&s&&f.byteLength===4)return f.getUint32(0,!0);if(r==="INT64"&&s&&f.byteLength===8)return f.getBigUint64(0,!0);if(r==="INT32"&&f.byteLength===4)return f.getInt32(0,!0);if(r==="INT64"&&f.byteLength===8)return f.getBigInt64(0,!0);if(i==="DECIMAL"){let l=t.scale||0;return l>308?ge(e)*10**-l:ge(e)/10**l}return o?.type==="FLOAT16"?Xe(e):o?.type==="UUID"?n.uuidFromBytes(e):e}function Ct(e,t,n=void 0){let r={...V,...n},i=Y(e);return{null_pages:i.field_1,min_values:i.field_2.map(o=>ee(o,t,r)),max_values:i.field_3.map(o=>ee(o,t,r)),boundary_order:Bt[i.field_4],null_counts:i.field_5,repetition_level_histograms:i.field_6,definition_level_histograms:i.field_7}}function we(e){let t=Y(e);return{page_locations:t.field_1.map(n=>({offset:n.field_1,compressed_page_size:n.field_2,first_row_index:n.field_3})),unencoded_byte_array_data_bytes:t.field_2}}var U=0xffffffffffffffffn,ne=0x9e3779b185ebca87n,Ae=0xc2b2ae3d27d4eb4fn,qt=0x165667b19e3779f9n,Yt=0x85ebca77c2b2ae63n,kt=0x27d4eb2f165667c5n;function K(e,t){return(e<<t|e>>64n-t)&U}function fe(e,t){return e=e+t*Ae&U,e=K(e,31n),e*ne&U}function De(e,t){return e^=fe(0n,t),e*ne+Yt&U}function W(e,t=0n){let n=new DataView(e.buffer,e.byteOffset,e.byteLength),r=e.byteLength,i=0,o;if(r>=32){let f=t+ne+Ae&U,s=t+Ae&U,l=t,u=t-ne&U;for(;i+32<=r;)f=fe(f,n.getBigUint64(i,!0)),i+=8,s=fe(s,n.getBigUint64(i,!0)),i+=8,l=fe(l,n.getBigUint64(i,!0)),i+=8,u=fe(u,n.getBigUint64(i,!0)),i+=8;o=K(f,1n)+K(s,7n)+K(l,12n)+K(u,18n)&U,o=De(o,f),o=De(o,s),o=De(o,l),o=De(o,u)}else o=t+kt&U;for(o=o+BigInt(r)&U;i+8<=r;)o^=fe(0n,n.getBigUint64(i,!0)),o=K(o,27n)*ne+Yt&U,i+=8;for(i+4<=r&&(o^=BigInt(n.getUint32(i,!0))*ne&U,o=K(o,23n)*Ae+qt&U,i+=4);i<r;)o^=BigInt(n.getUint8(i))*kt&U,o=K(o,11n)*ne&U,i+=1;return o^=o>>33n,o=o*Ae&U,o^=o>>29n,o=o*qt&U,o^=o>>32n,o}var Gn=new TextEncoder,jn=new Uint32Array([1203114875,1150766481,2284105051,2729912477,1884591559,770785867,2667333959,1550580529]);function zn(e,t){return Number((e>>32n)*BigInt(t)>>32n)}function Vn(e){let t=new Uint32Array(8),n=Number(e&0xffffffffn)|0;for(let r=0;r<8;r++)t[r]=1<<(Math.imul(n,jn[r])>>>27);return t}function ot(e,t){let n=zn(t,e.length>>3)<<3,r=Vn(t);for(let i=0;i<8;i++)if((e[n+i]&r[i])===0)return!1;return!0}function Gt(e){let t=Y(e),n=t.field_1;if(typeof n!="number"||n<=0||n%32!==0||!t.field_2?.field_1||!t.field_3?.field_1||!t.field_4?.field_1)return;let{view:r,offset:i}=e;if(i+n>r.byteLength)throw new Error(`parquet bloom filter truncated: need ${n} bytes, have ${r.byteLength-i}`);let o=new Uint32Array(n>>2);for(let f=0;f<o.length;f++)o[f]=r.getUint32(i+f*4,!0);return e.offset=i+n,{numBytes:n,blocks:o}}function ft(e,t){if(e==null)return;let{type:n,converted_type:r,logical_type:i}=t;if(n==="BOOLEAN")return typeof e!="boolean"?void 0:W(new Uint8Array([e?1:0]));if(n==="FLOAT"){if(typeof e!="number")return;let o=new ArrayBuffer(4);return new DataView(o).setFloat32(0,e,!0),W(new Uint8Array(o))}if(n==="DOUBLE"){if(typeof e!="number")return;let o=new ArrayBuffer(8);return new DataView(o).setFloat64(0,e,!0),W(new Uint8Array(o))}if(n==="INT32"){if(r==="DATE"||r==="DECIMAL"||r==="TIME_MILLIS"||i?.type==="DATE"||i?.type==="TIME"||i?.type==="DECIMAL"||typeof e!="number"||!Number.isInteger(e))return;let o=new ArrayBuffer(4);return new DataView(o).setInt32(0,e|0,!0),W(new Uint8Array(o))}if(n==="INT64"){if(r==="TIMESTAMP_MILLIS"||r==="TIMESTAMP_MICROS"||r==="TIME_MICROS"||r==="DECIMAL"||i?.type==="TIMESTAMP"||i?.type==="TIME"||i?.type==="DECIMAL")return;let o;if(typeof e=="bigint")o=e;else if(typeof e=="number"&&Number.isSafeInteger(e))o=BigInt(e);else return;let f=new ArrayBuffer(8);return new DataView(f).setBigUint64(0,BigInt.asUintN(64,o),!0),W(new Uint8Array(f))}if(n==="BYTE_ARRAY")return r==="JSON"||r==="BSON"||r==="DECIMAL"||i?.type==="JSON"||i?.type==="BSON"||i?.type==="VARIANT"||i?.type==="GEOMETRY"||i?.type==="GEOGRAPHY"?void 0:typeof e=="string"?W(Gn.encode(e)):e instanceof Uint8Array?W(e):void 0;if(n==="FIXED_LEN_BYTE_ARRAY")return r==="DECIMAL"||r==="INTERVAL"||i?.type==="DECIMAL"||i?.type==="UUID"||i?.type==="FLOAT16"||i?.type==="GEOMETRY"||i?.type==="GEOGRAPHY"?void 0:e instanceof Uint8Array?W(e):void 0}function jt(e){let t=new Set;return it(e,t),t}function it(e,t){if(e){if("$and"in e&&Array.isArray(e.$and)){for(let n of e.$and)it(n,t);return}if("$or"in e&&Array.isArray(e.$or)){for(let n of e.$or)it(n,t);return}if(!("$nor"in e))for(let[n,r]of Object.entries(e))n.startsWith("$")||(typeof r=="object"&&r!==null&&!Array.isArray(r)?("$eq"in r||"$in"in r)&&t.add(n):t.add(n))}}function st(e,t){for(let r=0;r<t.length;r+=1e4)e.push(...t.slice(r,r+1e4))}function $(e,t,n=!0){if(n?e===t:e==t)return!0;if(!e||!t||typeof e!="object"||typeof t!="object")return!1;if(e instanceof Uint8Array&&t instanceof Uint8Array){if(e.length!==t.length)return!1;for(let i=0;i<e.length;i++)if(e[i]!==t[i])return!1;return!0}if(e instanceof Date||t instanceof Date)return e instanceof Date&&t instanceof Date&&e.getTime()===t.getTime();if(Array.isArray(e)&&Array.isArray(t)){if(e.length!==t.length)return!1;for(let i=0;i<e.length;i++)if(!$(e[i],t[i],n))return!1;return!0}let r=Object.keys(e);if(r.length!==Object.keys(t).length)return!1;for(let i of r)if(!$(e[i],t[i],n))return!1;return!0}function at(e){if(!e)return[];if(e.length===1)return e[0];let t=[];for(let n of e)st(t,n);return t}var zt=new TextEncoder;function ae(e){if(!e)return[];let t=[];return"$and"in e&&Array.isArray(e.$and)?t.push(...e.$and.flatMap(ae)):"$or"in e&&Array.isArray(e.$or)?t.push(...e.$or.flatMap(ae)):"$nor"in e&&Array.isArray(e.$nor)?t.push(...e.$nor.flatMap(ae)):t.push(...Object.keys(e)),[...new Set(t)]}function Fe(e){return[...new Set(ae(e).map(t=>t.split(".")[0]))]}function J(e,t,n=!0){return"$and"in t&&Array.isArray(t.$and)?t.$and.every(r=>J(e,r,n)):"$or"in t&&Array.isArray(t.$or)?t.$or.some(r=>J(e,r,n)):"$nor"in t&&Array.isArray(t.$nor)?!t.$nor.some(r=>J(e,r,n)):Object.entries(t).every(([r,i])=>{let o=Zn(e,r);return typeof i!="object"||i===null||Array.isArray(i)?$(o,i,n):Object.entries(i||{}).every(([f,s])=>f==="$gt"?o!=null&&o>s:f==="$gte"?o!=null&&o>=s:f==="$lt"?o!=null&&o<s:f==="$lte"?o!=null&&o<=s:f==="$eq"?$(o,s,n):f==="$ne"?!$(o,s,n):f==="$in"?Array.isArray(s)&&Vt(o,s,n):f==="$nin"?Array.isArray(s)&&!Vt(o,s,n):f==="$not"?!J({value:o},{value:s},n):!0)})}function Vt(e,t,n){return t.some(r=>$(e,r,n)||Array.isArray(e)&&e.some(i=>$(i,r,n)))}function le({rowGroup:e,physicalColumns:t,filter:n,strict:r=!0,bloomFilters:i,schemaElements:o}){if(!n)return!1;if("$and"in n&&Array.isArray(n.$and))return n.$and.some(f=>le({rowGroup:e,physicalColumns:t,filter:f,strict:r,bloomFilters:i,schemaElements:o}));if("$or"in n&&Array.isArray(n.$or))return n.$or.every(f=>le({rowGroup:e,physicalColumns:t,filter:f,strict:r,bloomFilters:i,schemaElements:o}));if("$nor"in n&&Array.isArray(n.$nor))return!1;for(let[f,s]of Object.entries(n)){let l=t.indexOf(f);if(l===-1)continue;let u=e.columns[l].meta_data?.statistics,{min:c,max:a,min_value:d,max_value:p,null_count:m}=u||{},h=d!==void 0?d:c,y=p!==void 0?p:a,_=h!==void 0&&y!==void 0,g=i?.[f],w=o?.[f],E=J({value:null},{value:s},r)&&(m===void 0||m>0);if(_&&!E&&Zt(s,h,y,r,w))return!0;for(let[v,A]of Object.entries(s||{}))if(g&&w){if(v==="$eq"){let x=ft(A,w);if(x!==void 0&&!ot(g.blocks,x))return!0}if(v==="$in"&&Array.isArray(A)&&A.length>0){let x=!0;for(let L of A){let T=ft(L,w);if(T===void 0||ot(g.blocks,T)){x=!1;break}}if(x)return!0}}}return!1}function Zt(e,t,n,r,i){if(t===void 0||n===void 0)return!1;let o=i?.type==="FLOAT"||i?.type==="DOUBLE"||i?.logical_type?.type==="FLOAT16";for(let[f,s]of Object.entries(e||{})){let l=se(t,s,r,i),u=se(n,s,r,i),a=!(t instanceof Uint8Array||n instanceof Uint8Array)&&(i?.type!=="BYTE_ARRAY"||typeof s=="string"&&[...s].every(d=>d.charCodeAt(0)<=127));if(f==="$gt"&&a&&u!==void 0&&u<=0||f==="$gte"&&a&&u!==void 0&&u<0||f==="$lt"&&a&&l!==void 0&&l>=0||f==="$lte"&&a&&l!==void 0&&l>0)return!0;if(f==="$eq"){let d=se(s,t,r,i),p=se(s,n,r,i);if(d!==void 0&&d<0||p!==void 0&&p>0)return!0}if(f==="$ne"&&!o&&$(t,n,r)&&$(t,s,r)||f==="$in"&&Array.isArray(s)&&s.every(d=>{let p=se(d,t,r,i),m=se(d,n,r,i);return p!==void 0&&p<0||m!==void 0&&m>0})||f==="$nin"&&!o&&Array.isArray(s)&&$(t,n,r)&&s.some(d=>$(t,d,r)))return!0}return!1}function se(e,t,n,r){if(r?.type==="BYTE_ARRAY")return typeof e!="string"||typeof t!="string"?void 0:Wt(zt.encode(e),zt.encode(t));if(e instanceof Uint8Array||t instanceof Uint8Array)return!(e instanceof Uint8Array)||!(t instanceof Uint8Array)?void 0:Wt(e,t);if(e<t)return-1;if(e>t)return 1;if($(e,t,n))return 0}function Wt(e,t){let n=Math.min(e.length,t.length);for(let r=0;r<n;r++){if(e[r]<t[r])return-1;if(e[r]>t[r])return 1}return e.length<t.length?-1:e.length>t.length?1:0}function Wn(e,t){return J({value:null},{value:e},t)}function $e(e,t,n,r=!0){if(!e)return;if("$and"in e&&Array.isArray(e.$and)){let o;for(let f of e.$and)o=Ht(o,$e(f,t,n,r));return o}if("$or"in e&&Array.isArray(e.$or)){let o=[];for(let f of e.$or){let s=$e(f,t,n,r);if(!s)return;o=Hn(o,s)}return o}if("$nor"in e&&Array.isArray(e.$nor))return;let i;for(let[o,f]of Object.entries(e)){let s=t[o];if(!s)continue;let l=Wn(f,r),u=[];for(let c=0;c<s.pageStarts.length;c++){let a=s.pageStarts[c],d=c+1<s.pageStarts.length?s.pageStarts[c+1]:n,p=s.nullCounts?.[c],m=l&&(p===void 0||p>0);if(!(!s.nullPages[c]&&!m&&Zt(f,s.minValues[c],s.maxValues[c],r,s.element))){let y=u[u.length-1];y&&y[1]===a?y[1]=d:u.push([a,d])}}i=Ht(i,u)}return i}function Ht(e,t){if(!e)return t;if(!t)return e;let n=[],r=0,i=0;for(;r<e.length&&i<t.length;){let o=Math.max(e[r][0],t[i][0]),f=Math.min(e[r][1],t[i][1]);o<f&&n.push([o,f]),e[r][1]<t[i][1]?r++:i++}return n}function Hn(e,t){let n=[],r=0,i=0;for(;r<e.length||i<t.length;){let o=i>=t.length||r<e.length&&e[r][0]<=t[i][0]?e[r++]:t[i++],f=n[n.length-1];f&&o[0]<=f[1]?f[1]=Math.max(f[1],o[1]):n.push([o[0],o[1]])}return n}function Zn(e,t){let n=e;for(let r of t.split("."))n=n?.[r];return n}var Kt=1<<21,Kn=8192;function Qt(e){let{metadata:t,rowStart:n=0,columns:r,useOffsetIndex:i=!1}=e;if(!t)throw new Error("parquetPlan requires metadata");let o=[],f=[],s=[],l=Xt(e);for(let u of l.groups){let c=en({...u,columns:r,useOffsetIndex:i});o.push(...c.groups),f.push(...c.fetches),s.push(...c.indexes)}return f.push(...s),{metadata:t,rowStart:n,rowEnd:l.rowEnd,columns:r,fetches:f,groups:o}}function Xt({metadata:e,rowStart:t=0,rowEnd:n=1/0,columns:r,filter:i,filterStrict:o=!0,bloomFiltersByGroup:f,schemaElements:s,pageRangesByGroup:l,pageLocationsByGroup:u}){if(!e)throw new Error("parquetPlan requires metadata");let c=C(e),a=Pe(c),d=i?{...on(c),...s}:s,p=[],m=0;for(let h=0;h<e.row_groups.length;h++){let y=e.row_groups[h],_=Number(y.num_rows),g=m+_;if(_>0&&g>t&&m<n&&!le({rowGroup:y,physicalColumns:a,filter:i,strict:o,bloomFilters:f?.[h],schemaElements:d})){let w=Math.max(t-m,0),E=Math.min(n-m,_),v=l?.[h],A=u?.[h],x=v?v.map(([L,T])=>[Math.max(L,w),Math.min(T,E)]).filter(([L,T])=>L<T):[[w,E]];x.length>1&&(x=y.columns.every(T=>{let B=T.meta_data?.path_in_schema[0],P=T.meta_data?.path_in_schema.join(".");return r&&B&&!r.includes(B)?!0:!!(T.offset_index_offset&&T.offset_index_length)||!!(P&&A?.[P])})?Jn(x,y,r,A):[[x[0][0],x[x.length-1][1]]]),x.length&&p.push({rowGroup:y,groupIndex:h,groupStart:m,groupRows:_,ranges:x,pageRanges:v,pageLocations:A})}m=g}return{groups:p,rowEnd:isFinite(n)?n:m}}function en({rowGroup:e,groupStart:t,groupRows:n,ranges:r,columns:i,useOffsetIndex:o=!1,pageRanges:f,pageLocations:s}){let l=[],u=[],c=[],a=r.length>1||r[0][0]>0||r[0][1]<n;for(let h of e.columns){let y=h.meta_data;if(h.file_path)throw new Error("parquet file_path not supported");if(!y)throw new Error("parquet column metadata is undefined");if(i&&!i.includes(y.path_in_schema[0]))continue;let _=y.dictionary_page_offset||y.data_page_offset,g=Number(_),w=Number(_+y.total_compressed_size),E=s?.[y.path_in_schema.join(".")];if(E&&a)l.push({columnMetadata:y,pageLocations:E,range:{startByte:g,endByte:w}});else if((o||f)&&h.offset_index_offset&&h.offset_index_length&&a){let v=Number(h.offset_index_offset);l.push({columnMetadata:y,offsetIndex:{startByte:v,endByte:v+h.offset_index_length},range:{startByte:Number(_),endByte:w}})}else l.push({columnMetadata:y,range:{startByte:g,endByte:w}})}let d=[],p;for(let h of l)"pageLocations"in h||("offsetIndex"in h?c.push(h.offsetIndex):i?d.push(h.range):p&&h.range.endByte-p.startByte<=Kt?p.endByte=h.range.endByte:(p&&u.push(p),p={...h.range}));return p&&u.push(p),u.push(...rn(d,Kn,Kt)),{groups:r.map(([h,y])=>({chunks:l,rowGroup:e,groupStart:t,groupRows:n,selectStart:h,selectEnd:y})),fetches:u,indexes:c}}function Jn(e,t,n,r){let i=t.columns.filter(f=>!n||n.includes(f.meta_data?.path_in_schema[0]||"")).map(f=>r?.[f.meta_data?.path_in_schema.join(".")||""]),o=[];for(let f of e){let s=o[o.length-1],l=s&&i.some(u=>{if(!u)return!0;let c=Jt(s,u,Number(t.num_rows)),a=Jt(f,u,Number(t.num_rows));return c[0]<=a[1]&&a[0]<=c[1]});s&&l?s[1]=f[1]:o.push([...f])}return o}function Jt([e,t],n,r){let i=1/0,o=-1/0;for(let f=0;f<n.length;f++){let s=Number(n[f].first_row_index);(f+1<n.length?Number(n[f+1].first_row_index):r)>e&&s<t&&(i=Math.min(i,f),o=f)}return[i,o]}async function tn({file:e,metadata:t,filter:n,filterStrict:r=!0}){let i=t.row_groups.map(()=>({})),o=jt(n);if(o.size===0)return i;let f=Pe(C(t)),s=[];return t.row_groups.forEach((l,u)=>{if(!le({rowGroup:l,physicalColumns:f,filter:n,strict:r}))for(let c of o){let a=f.indexOf(c);if(a===-1)continue;let d=l.columns[a]?.meta_data;if(!d?.bloom_filter_offset||!d.bloom_filter_length)continue;let p=Number(d.bloom_filter_offset),m=p+d.bloom_filter_length;s.push((async()=>{let h=await e.slice(p,m),y=Gt({view:new DataView(h),offset:0});y&&(i[u][c]=y)})())}}),s.length&&await Promise.all(s),i}async function nn({file:e,metadata:t,filter:n,filterStrict:r=!0,rowStart:i=0,rowEnd:o=1/0,columns:f,bloomFiltersByGroup:s,schemaElements:l,parsers:u}){let c=t.row_groups.map(()=>{}),a=t.row_groups.map(()=>({}));if(n&&"$nor"in n&&Array.isArray(n.$nor))return{pageRangesByGroup:c,pageLocationsByGroup:a};let d=ae(n);if(!d.length)return{pageRangesByGroup:c,pageLocationsByGroup:a};let p=C(t),m=Pe(p),h={...on(p),...l},y=[],_=[],g=[],w=0;if(t.row_groups.forEach((E,v)=>{let A=Number(E.num_rows),x=w+A,L=A>0&&x>i&&w<o;if(w=x,!L||le({rowGroup:E,physicalColumns:m,filter:n,strict:r,bloomFilters:s?.[v],schemaElements:h}))return;let T={},B=0,P=new Set,M=!1;for(let R of d){let b=m.indexOf(R);if(b===-1)continue;let I=E.columns[b];if(!I?.meta_data||!I.column_index_offset||!I.column_index_length||!I.offset_index_offset||!I.offset_index_length)continue;let F=h[R];if(!F)continue;M=!0,P.add(R);let q=Number(I.column_index_offset),k=Number(I.offset_index_offset),Z=q+I.column_index_length,Q=k+I.offset_index_length;y.push({startByte:q,endByte:Z},{startByte:k,endByte:Q}),B++,_.push(async oe=>{let[Te,Le]=await Promise.all([oe.slice(q,Z),oe.slice(k,Q)]),X=Ct({view:new DataView(Te),offset:0},F,u),de=we({view:new DataView(Le),offset:0});a[v][R]=de.page_locations,T[R]={minValues:X.min_values,maxValues:X.max_values,nullPages:X.null_pages,nullCounts:X.null_counts,pageStarts:de.page_locations.map(j=>Number(j.first_row_index)),element:F}})}if(M)for(let R of E.columns){let b=R.meta_data;if(!b)continue;let I=b.path_in_schema[0],O=b.path_in_schema.join(".");if(f&&!f.includes(I)||P.has(O)||!R.offset_index_offset||!R.offset_index_length)continue;P.add(O);let F=Number(R.offset_index_offset),q=F+R.offset_index_length;y.push({startByte:F,endByte:q}),B++,_.push(async k=>{let Z=await k.slice(F,q),Q=we({view:new DataView(Z),offset:0});a[v][O]=Q.page_locations})}B&&g.push({rgIdx:v,groupRows:A,columnPages:T})}),_.length){let E=lt(e,{fetches:rn(y)});await Promise.all(_.map(v=>v(E)));for(let{rgIdx:v,groupRows:A,columnPages:x}of g)c[v]=$e(n,x,A,r)}return{pageRangesByGroup:c,pageLocationsByGroup:a}}function rn(e,t=0,n=1/0){let r=e.map(o=>({...o})).sort((o,f)=>o.startByte-f.startByte||o.endByte-f.endByte),i=[];for(let o of r){let f=i[i.length-1];f&&o.startByte<=f.endByte+t&&Math.max(f.endByte,o.endByte)-f.startByte<=n?f.endByte=Math.max(f.endByte,o.endByte):i.push(o)}return i}function on(e){let t={};function n(r){if(r.children.length)for(let i of r.children)n(i);else t[r.path.join(".")]=r.element}return n(e),t}function lt(e,{fetches:t}){let n=t.map(({startByte:r,endByte:i})=>e.slice(r,i));return{byteLength:e.byteLength,slice(r,i=e.byteLength){let o=t.findIndex(({startByte:f,endByte:s})=>f<=r&&i<=s);if(o<0)return e.slice(r,i);if(t[o].startByte!==r||t[o].endByte!==i){let f=r-t[o].startByte,s=i-t[o].startByte;return n[o]instanceof Promise?n[o].then(l=>l.slice(f,s)):n[o].slice(f,s)}else return n[o]}}}var ut=new TextDecoder,fn=new WeakMap;function dt(e,t=V){if(Array.isArray(e))return e.map(n=>dt(n,t));if(typeof e!="object")return e;if("metadata"in e){let n=Qn(e.metadata),r=e.typed_value&&Ce(e.typed_value,n,t),i=e.value&&ve(qe(e.value),n,t);return r&&i?{...i,...r}:r??i}return e}function Ce(e,t,n){if(e instanceof Date)return e;if(e&&typeof e=="object"&&!Array.isArray(e)&&!(e instanceof Uint8Array)){if("typed_value"in e&&e.typed_value!==null&&e.typed_value!==void 0)return Ce(e.typed_value,t,n);if("value"in e&&e.value instanceof Uint8Array)return ve(qe(e.value),t,n);if("typed_value"in e||"value"in e)return null;let r={};for(let[i,o]of Object.entries(e))t.dictionary.includes(i)&&(r[i]=Ce(o,t,n));return r}return e instanceof Uint8Array?ve(qe(e),t,n):Array.isArray(e)?e.map(r=>Ce(r,t,n)):e}function qe(e){return{view:new DataView(e.buffer,e.byteOffset,e.byteLength),offset:0}}function Qn(e){let t=fn.get(e.buffer);t||(t=new Map,fn.set(e.buffer,t));let n=`${e.byteOffset}:${e.byteLength}`,r=t.get(n);if(r)return r;let i=qe(e),o=i.view.getUint8(i.offset++),f=o&15;if(f!==1)throw new Error(`parquet unsupported variant metadata version: ${f}`);let s=(o>>4&1)===1,l=(o>>6&3)+1,u=re(i,l),c=new Array(u+1);for(let m=0;m<c.length;m++)c[m]=re(i,l);let a=i.offset,d=new Array(u);for(let m=0;m<u;m++){let h=c[m],y=c[m+1],_=new Uint8Array(e.buffer,e.byteOffset+a+h,y-h);d[m]=ut.decode(_)}let p={dictionary:d,sorted:s};return t.set(n,p),p}function re(e,t){let n=0;for(let r=0;r<t;r++)n|=e.view.getUint8(e.offset+r)<<r*8;return e.offset+=t,n}function ve(e,t,n){let r=e.view.getUint8(e.offset++),i=r&3,o=r>>2;if(i===0)return Xn(e,o,n);if(i===2)return er(e,o,t,n);if(i===3)return tr(e,o,t,n);let f=new Uint8Array(e.view.buffer,e.view.byteOffset+e.offset,o);return e.offset+=o,ut.decode(f)}function Xn(e,t,n){switch(t){case 0:return null;case 1:return!0;case 2:return!1;case 3:{let r=e.view.getInt8(e.offset);return e.offset+=1,r}case 4:{let r=e.view.getInt16(e.offset,!0);return e.offset+=2,r}case 5:{let r=e.view.getInt32(e.offset,!0);return e.offset+=4,r}case 6:{let r=e.view.getBigInt64(e.offset,!0);return e.offset+=8,r}case 7:{let r=e.view.getFloat64(e.offset,!0);return e.offset+=8,r}case 8:return ct(e,4);case 9:return ct(e,8);case 10:return ct(e,16);case 11:{let r=e.view.getInt32(e.offset,!0);return e.offset+=4,n.dateFromDays(r)}case 12:case 13:{let r=e.view.getBigInt64(e.offset,!0);return e.offset+=8,n.timestampFromMicroseconds(r)}case 14:{let r=e.view.getFloat32(e.offset,!0);return e.offset+=4,r}case 15:return sn(e);case 16:{let r=sn(e);return ut.decode(r)}case 17:{let r=e.view.getBigInt64(e.offset,!0);return e.offset+=8,r}case 18:case 19:{let r=e.view.getBigInt64(e.offset,!0);return e.offset+=8,n.timestampFromNanoseconds(r)}case 20:{let r=new Uint8Array(e.view.buffer,e.view.byteOffset+e.offset,16);e.offset+=16;let i=Array.from(r,o=>o.toString(16).padStart(2,"0")).join("");return`${i.slice(0,8)}-${i.slice(8,12)}-${i.slice(12,16)}-${i.slice(16,20)}-${i.slice(20)}`}default:throw new Error(`parquet unsupported variant primitive type: ${t}`)}}function er(e,t,n,r){let i=(t&3)+1,o=(t>>2&3)+1,s=t>>4&1?re(e,4):e.view.getUint8(e.offset++),l=new Array(s);for(let a=0;a<s;a++)l[a]=re(e,o);let u=new Array(s+1);for(let a=0;a<u.length;a++)u[a]=re(e,i);let c={};for(let a=0;a<s;a++){let d=n.dictionary[l[a]],p={view:e.view,offset:e.offset+u[a]};c[d]=ve(p,n,r)}return e.offset+=u[u.length-1],c}function tr(e,t,n,r){let i=t&3,o=t>>2&1,f=i+1,s=re(e,o?4:1),l=new Array(s+1);for(let a=0;a<l.length;a++)l[a]=re(e,f);let u=e.offset,c=new Array(s);for(let a=0;a<s;a++){let d={view:e.view,offset:u+l[a]};c[a]=ve(d,n,r)}return e.offset=u+l[l.length-1],c}function ct(e,t){let n=e.view.getUint8(e.offset);e.offset+=1;let r;if(t===4)r=BigInt(e.view.getInt32(e.offset,!0)),e.offset+=4;else if(t===8)r=e.view.getBigInt64(e.offset,!0),e.offset+=8;else{let i=e.view.getBigUint64(e.offset,!0);r=e.view.getBigInt64(e.offset+8,!0)<<64n|i,e.offset+=16}return Number(r)/10**n}function sn(e){let t=e.view.getUint32(e.offset,!0);e.offset+=4;let n=new Uint8Array(e.view.buffer,e.view.byteOffset+e.offset,t);return e.offset+=t,n}function pt(e,t,n,r,i){let o=_e(i);if(!t?.length&&!n.length){if(!o||!r.length)return r;t=new Array(r.length).fill(o)}let f=t?.length||n.length,s=i.map(({element:m})=>m.repetition_type),l=0,u=[e],c=e,a=0,d=0,p=0;if(n[0])for(;a<s.length-2&&p<n[0];)a++,s[a]!=="REQUIRED"&&(c=c.at(-1),u.push(c),d++),s[a]==="REPEATED"&&p++;for(let m=0;m<f;m++){let h=t?.length?t[m]:o,y=n[m];for(;a&&(y<p||s[a]!=="REPEATED");)s[a]!=="REQUIRED"&&(u.pop(),d--),s[a]==="REPEATED"&&p--,a--;for(c=u.at(-1);(a<s.length-2||s[a+1]==="REPEATED")&&(d<h||s[a+1]==="REQUIRED");){if(a++,s[a]!=="REQUIRED"){let _=[];c.push(_),c=_,u.push(_),d++}s[a]==="REPEATED"&&p++}h===o?c.push(r[l++]):a===s.length-2?c.push(s[a+1]==="REPEATED"?[]:null):c.push([])}if(!e.length)for(let m=0;m<o;m++){let h=[];c.push(h),c=h}return e}function ce(e,t,n,r=0){let i=t.path.join("."),o=t.element.repetition_type==="OPTIONAL",f=o?r+1:r;if(Mt(t)){let s=t.children[0],l=f;s.children.length===1&&(s=s.children[0],l++),ce(e,s,n,l);let u=s.path.join("."),c=e.get(u);if(!c)throw new Error("parquet list column missing values");o&&ke(c,r),e.set(i,c),e.delete(u);return}if(Dt(t)){let s=t.children[0].element.name;ce(e,t.children[0].children[0],n,f+1),ce(e,t.children[0].children[1],n,f+1);let l=e.get(`${i}.${s}.key`),u=e.get(`${i}.${s}.value`);if(!l)throw new Error("parquet map column missing keys");if(!u)throw new Error("parquet map column missing values");if(l.length!==u.length)throw new Error("parquet map column key/value length mismatch");let c=an(l,u,f);o&&ke(c,r),e.delete(`${i}.${s}.key`),e.delete(`${i}.${s}.value`),e.set(i,c);return}if(t.children.length){let s=t.element.repetition_type==="REQUIRED"?r:r+1,l={};for(let c of t.children){ce(e,c,n,s);let a=e.get(c.path.join("."));if(!a)throw new Error("parquet struct missing child data");l[c.element.name]=a}for(let c of t.children)e.delete(c.path.join("."));let u=ln(l,s);t.element.logical_type?.type==="VARIANT"&&(u=dt(u,n)),o&&ke(u,r),e.set(i,u)}}function ke(e,t){for(let n=0;n<e.length;n++)t?ke(e[n],t-1):e[n]=e[n].length?e[n][0]:null}function an(e,t,n){let r=[];for(let i=0;i<e.length;i++)if(n)r.push(an(e[i],t[i],n-1));else if(e[i]){let o={};for(let f=0;f<e[i].length;f++){let s=t[i][f];o[e[i][f]]=s===void 0?null:s}r.push(o)}else r.push(void 0);return r}function ln(e,t){let n=Object.keys(e),r=e[n[0]]?.length,i=[];for(let o=0;o<r;o++){let f={};for(let s of n){if(e[s].length!==r)throw new Error("parquet struct parsing error");f[s]=e[s][o]}t?i.push(ln(f,t-1)):i.push(f)}return i}var cn=[1,10,100,1e3,1e4,1e5,1e6,1e7,1e8,1e9,1e10,1e11,1e12,1e13,1e14,1e15,1e16,1e17,1e18],un=[1,.1,.01,.001,1e-4,1e-5,1e-6,1e-7,1e-8,1e-9,1e-10,1e-11,1e-12,1e-13,1e-14,1e-15,1e-16,1e-17,1e-18],nr=cn.slice(0,11).map(Math.fround),rr=un.slice(0,11).map(Math.fround);function mt(e,t,n){if(n==="FLOAT")return ir(e,t);if(n==="DOUBLE")return or(e,t);throw new Error(`ALP encoding unsupported type: ${n}`)}function dn(e){let{view:t}=e,n=t.getUint8(e.offset++);if(n!==0)throw new Error(`ALP unsupported compression mode: ${n}`);let r=t.getUint8(e.offset++);if(r!==0)throw new Error(`ALP unsupported integer encoding: ${r}`);let i=t.getUint8(e.offset++);if(i<3||i>15)throw new Error(`ALP invalid log_vector_size: ${i}`);let o=1<<i,f=t.getInt32(e.offset,!0);e.offset+=4;let s=Math.ceil(f/o),l=e.offset;return e.offset+=s*4,{vectorSize:o,numElements:f,numVectors:s,offsetArrayStart:l}}function ir(e,t){let{view:n}=e,{vectorSize:r,numElements:i,numVectors:o,offsetArrayStart:f}=dn(e);if(i!==t)throw new Error(`ALP num_elements ${i} does not match expected ${t}`);let s=new Float32Array(t),l=new Uint8Array(s.buffer);for(let u=0;u<o;u++){e.offset=f+n.getUint32(f+u*4,!0);let c=u*r,a=Math.min(r,i-c),d=n.getUint8(e.offset++),p=n.getUint8(e.offset++),m=n.getUint16(e.offset,!0);e.offset+=2;let h=n.getInt32(e.offset,!0);e.offset+=4;let y=n.getUint8(e.offset++),_=mn(e,a,y),g=nr[p],w=rr[d];for(let E=0;E<a;E++){let v=_[E]+h|0;s[c+E]=Math.fround(Math.fround(v)*g)*w}pn(e,m,4,l,c)}return s}function or(e,t){let{view:n}=e,{vectorSize:r,numElements:i,numVectors:o,offsetArrayStart:f}=dn(e);if(i!==t)throw new Error(`ALP num_elements ${i} does not match expected ${t}`);let s=new Float64Array(t),l=new Uint8Array(s.buffer);for(let u=0;u<o;u++){e.offset=f+n.getUint32(f+u*4,!0);let c=u*r,a=Math.min(r,i-c),d=n.getUint8(e.offset++),p=n.getUint8(e.offset++),m=n.getUint16(e.offset,!0);e.offset+=2;let h=n.getBigInt64(e.offset,!0);e.offset+=8;let y=n.getUint8(e.offset++),_=cn[p],g=un[d],w=Number(h);if(y<=32&&Number.isSafeInteger(w)){let E=mn(e,a,y);for(let v=0;v<a;v++)s[c+v]=(E[v]+w)*_*g}else{let E=fr(e,a,y);for(let v=0;v<a;v++){let A=BigInt.asIntN(64,E[v]+h);s[c+v]=Number(A)*_*g}}pn(e,m,8,l,c)}return s}function pn(e,t,n,r,i){if(!t)return;let{view:o}=e,f=e.offset,s=f+t*2,l=new Uint8Array(o.buffer,o.byteOffset+s,t*n);for(let u=0;u<t;u++){let c=o.getUint16(f+u*2,!0),a=(i+c)*n;r.set(l.subarray(u*n,(u+1)*n),a)}e.offset=s+t*n}function mn(e,t,n){let r=new Uint32Array(t);if(!n)return r;let{view:i}=e,o=e.offset,f=2**n,s=0;for(let l=0;l<t;l++){let u=o+(s>>>3),c=s&7,a=i.getUint8(u++)>>>c,d=8-c;for(;d<n;)a+=i.getUint8(u++)*2**d,d+=8;r[l]=a%f,s+=n}return e.offset=o+Math.ceil(t*n/8),r}function fr(e,t,n){let r=new BigUint64Array(t);if(!n)return r;let{view:i}=e,o=e.offset,f=(1n<<BigInt(n))-1n,s=0n,l=0,u=o;for(let c=0;c<t;c++){for(;l<n;)s|=BigInt(i.getUint8(u++))<<BigInt(l),l+=8;r[c]=s&f,s>>=BigInt(n),l-=n}return e.offset=o+Math.ceil(t*n/8),r}function ue(e,t,n){if(n instanceof Int32Array){sr(e,t,n);return}let r=D(e),i=D(e);D(e);let o=Me(e),f=0;n[f++]=o;let s=r/i;for(;f<t;){let l=Me(e),u=new Uint8Array(i);for(let c=0;c<i;c++)u[c]=e.view.getUint8(e.offset++);for(let c=0;c<i&&f<t;c++){let a=u[c];if(a){let d=0,p=s,m=(1n<<BigInt(a))-1n;for(;p&&f<t;){let h=BigInt(e.view.getUint32(e.offset,!0)>>>d)&m;for(d+=a;d>=32;)d-=32,e.offset+=4,d&&(h|=BigInt(e.view.getUint32(e.offset,!0))<<BigInt(a-d)&m);let y=l+h;o+=y,n[f++]=o,p--}p&&(e.offset+=Math.ceil((p*a+d)/8))}else for(let d=0;d<s&&f<t;d++)o+=l,n[f++]=o}}}function sr(e,t,n){let r=D(e),i=D(e);D(e);let o=Ue(e),f=0;n[f++]=o;let s=r/i,{view:l}=e;for(;f<t;){let u=ar(e),c=e.offset,a=c+i;for(let d=0;d<i&&f<t;d++){let p=l.getUint8(c+d),m=a+s*p/8,h=0;for(let y=0;y<s&&f<t;y++){let _=0,g=0;for(;g<p;){let w=Math.min(8-h,p-g);g<32&&(_|=(l.getUint8(a)>>>h&(1<<w)-1)<<g),g+=w,h+=w,h===8&&(h=0,a++)}o=o+u+_|0,n[f++]=o}a=m}e.offset=a}}function ar(e){let t=e.offset,n=D(e),r=e.offset-t===5?e.view.getUint8(t+4)>>>4&1:0;return(n>>>1|r<<31)^-(n&1)}function ht(e,t,n){let r=new Int32Array(t);ue(e,t,r);for(let i=0;i<t;i++)n[i]=new Uint8Array(e.view.buffer,e.view.byteOffset+e.offset,r[i]),e.offset+=r[i]}function gt(e,t,n){let r=new Int32Array(t);ue(e,t,r);let i=new Int32Array(t);ue(e,t,i);for(let o=0;o<t;o++){let f=new Uint8Array(e.view.buffer,e.view.byteOffset+e.offset,i[o]);r[o]?(n[o]=new Uint8Array(r[o]+i[o]),n[o].set(n[o-1].subarray(0,r[o])),n[o].set(f,r[o])):n[o]=f,e.offset+=i[o]}}function H(e,t,n,r){r===void 0&&(r=e.view.getUint32(e.offset,!0),e.offset+=4);let i=e.offset,o=0;for(;o<n.length;){let f=D(e);if(f&1)o=cr(e,f,t,n,o);else{let s=f>>>1;lr(e,s,t,n,o),o+=s}}e.offset=i+r}function lr(e,t,n,r,i){let o=n+7>>3,f=0;for(let s=0;s<o;s++)f|=e.view.getUint8(e.offset++)<<(s<<3);for(let s=0;s<t;s++)r[i+s]=f}function cr(e,t,n,r,i){let o=t>>1<<3,f=(1<<n)-1,s=0;if(e.offset<e.view.byteLength)s=e.view.getUint8(e.offset++);else if(f)throw new Error(`parquet bitpack offset ${e.offset} out of range`);let l=8,u=0;for(;o;)u>8?(u-=8,l-=8,s>>>=8):l-u<n?(s|=e.view.getUint8(e.offset)<<l,e.offset++,l+=8):(i<r.length&&(r[i++]=s>>u&f),o--,u+=n);return i}function _t(e,t,n,r){let i=ur(n,r),o=new Uint8Array(t*i);for(let f=0;f<i;f++)for(let s=0;s<t;s++)o[s*i+f]=e.view.getUint8(e.offset++);if(n==="FLOAT")return new Float32Array(o.buffer);if(n==="DOUBLE")return new Float64Array(o.buffer);if(n==="INT32")return new Int32Array(o.buffer);if(n==="INT64")return new BigInt64Array(o.buffer);if(n==="FIXED_LEN_BYTE_ARRAY"){let f=new Array(t);for(let s=0;s<t;s++)f[s]=o.subarray(s*i,(s+1)*i);return f}throw new Error(`parquet byte_stream_split unsupported type: ${n}`)}function ur(e,t){switch(e){case"INT32":case"FLOAT":return 4;case"INT64":case"DOUBLE":return 8;case"FIXED_LEN_BYTE_ARRAY":if(!t)throw new Error("parquet byteWidth missing type_length");return t;default:throw new Error(`parquet unsupported type: ${e}`)}}function Ee(e,t,n,r){if(n===0)return[];if(t==="BOOLEAN")return dr(e,n);if(t==="INT32")return pr(e,n);if(t==="INT64")return mr(e,n);if(t==="INT96")return hr(e,n);if(t==="FLOAT")return gr(e,n);if(t==="DOUBLE")return _r(e,n);if(t==="BYTE_ARRAY")return yr(e,n);if(t==="FIXED_LEN_BYTE_ARRAY"){if(!r)throw new Error("parquet missing fixed length");return wr(e,n,r)}else throw new Error(`parquet unhandled type: ${t}`)}function dr(e,t){let n=new Array(t);for(let r=0;r<t;r++){let i=e.offset+(r/8|0),o=r%8,f=e.view.getUint8(i);n[r]=(f&1<<o)!==0}return e.offset+=Math.ceil(t/8),n}function pr(e,t){let n=(e.view.byteOffset+e.offset)%4?new Int32Array(Ye(e.view.buffer,e.view.byteOffset+e.offset,t*4)):new Int32Array(e.view.buffer,e.view.byteOffset+e.offset,t);return e.offset+=t*4,n}function mr(e,t){let n=(e.view.byteOffset+e.offset)%8?new BigInt64Array(Ye(e.view.buffer,e.view.byteOffset+e.offset,t*8)):new BigInt64Array(e.view.buffer,e.view.byteOffset+e.offset,t);return e.offset+=t*8,n}function hr(e,t){let n=new Array(t);for(let r=0;r<t;r++){let i=e.view.getBigInt64(e.offset+r*12,!0),o=e.view.getInt32(e.offset+r*12+8,!0);n[r]=BigInt(o)<<64n|i}return e.offset+=t*12,n}function gr(e,t){let n=(e.view.byteOffset+e.offset)%4?new Float32Array(Ye(e.view.buffer,e.view.byteOffset+e.offset,t*4)):new Float32Array(e.view.buffer,e.view.byteOffset+e.offset,t);return e.offset+=t*4,n}function _r(e,t){let n=(e.view.byteOffset+e.offset)%8?new Float64Array(Ye(e.view.buffer,e.view.byteOffset+e.offset,t*8)):new Float64Array(e.view.buffer,e.view.byteOffset+e.offset,t);return e.offset+=t*8,n}function yr(e,t){let n=new Array(t);for(let r=0;r<t;r++){let i=e.view.getUint32(e.offset,!0);e.offset+=4,n[r]=new Uint8Array(e.view.buffer,e.view.byteOffset+e.offset,i),e.offset+=i}return n}function wr(e,t,n){let r=new Array(t);for(let i=0;i<t;i++)r[i]=new Uint8Array(e.view.buffer,e.view.byteOffset+e.offset,n),e.offset+=n;return r}function Ye(e,t,n){let r=new ArrayBuffer(n);return new Uint8Array(r).set(new Uint8Array(e,t,n)),r}var Ar=[0,255,65535,16777215,4294967295];function hn(e,t,n,r,i){for(let o=0;o<i;o++)n[r+o]=e[t+o]}function gn(e,t){let n=e.byteLength,r=t.byteLength,i=0,o=0;for(;i<n;){let f=e[i];if(i++,f<128)break}if(r&&i>=n)throw new Error("invalid snappy length header");for(;i<n;){let f=e[i],s=0;if(i++,i>=n)throw new Error("missing eof marker");if((f&3)===0){let l=(f>>>2)+1;if(l>60){if(i+3>=n)throw new Error("snappy error literal pos + 3 >= inputLength");let u=l-60;l=e[i]+(e[i+1]<<8)+(e[i+2]<<16)+(e[i+3]<<24),l=(l&Ar[u])+1,i+=u}if(i+l>n)throw new Error("snappy error literal exceeds input length");hn(e,i,t,o,l),i+=l,o+=l}else{let l=0;switch(f&3){case 1:s=(f>>>2&7)+4,l=e[i]+(f>>>5<<8),i++;break;case 2:if(n<=i+1)throw new Error("snappy error end of input");s=(f>>>2)+1,l=e[i]+(e[i+1]<<8),i+=2;break;case 3:if(n<=i+3)throw new Error("snappy error end of input");s=(f>>>2)+1,l=e[i]+(e[i+1]<<8)+(e[i+2]<<16)+(e[i+3]<<24),i+=4;break;default:break}if(l===0||isNaN(l))throw new Error(`invalid offset ${l} pos ${i} inputLength ${n}`);if(l>o)throw new Error("cannot copy from before start of buffer");hn(t,o-l,t,o,s),o+=s}}if(o!==r)throw new Error("premature end of input")}function _n(e,t,{type:n,element:r,schemaPath:i}){let o=new DataView(e.buffer,e.byteOffset,e.byteLength),f={view:o,offset:0},s,l=vr(f,t,i),{definitionLevels:u,numNulls:c}=Er(f,t,i),a=t.num_values-c;if(t.encoding==="PLAIN")s=Ee(f,n,a,r.type_length);else if(t.encoding==="PLAIN_DICTIONARY"||t.encoding==="RLE_DICTIONARY"||t.encoding==="RLE"){let d=n==="BOOLEAN"?1:o.getUint8(f.offset++);d?(s=new Array(a),n==="BOOLEAN"?(H(f,d,s),s=s.map(p=>!!p)):H(f,d,s,o.byteLength-f.offset)):s=new Uint8Array(a)}else if(t.encoding==="BYTE_STREAM_SPLIT")s=_t(f,a,n,r.type_length);else if(t.encoding==="ALP")s=mt(f,a,n);else if(t.encoding==="DELTA_BINARY_PACKED")s=n==="INT32"?new Int32Array(a):new BigInt64Array(a),ue(f,a,s);else if(t.encoding==="DELTA_LENGTH_BYTE_ARRAY")s=new Array(a),ht(f,a,s);else if(t.encoding==="DELTA_BYTE_ARRAY")s=new Array(a),gt(f,a,s);else throw new Error(`parquet unsupported encoding: ${t.encoding}`);return{definitionLevels:u,repetitionLevels:l,dataPage:s}}function vr(e,t,n){if(n.length>1){let r=tt(n);if(r){let i=new Array(t.num_values);return H(e,je(r),i),i}}return[]}function Er(e,t,n){let r=_e(n);if(!r)return{definitionLevels:[],numNulls:0};let i=new Array(t.num_values);H(e,je(r),i);let o=t.num_values;for(let f of i)f===r&&o--;return o===0&&(i.length=0),{definitionLevels:i,numNulls:o}}function Ge(e,t,n,r){let i,o=r?.[n];if(n==="UNCOMPRESSED")i=e;else if(o)i=o(e,t);else if(n==="SNAPPY")i=new Uint8Array(t),gn(e,i);else throw new Error(`parquet unsupported compression codec: ${n}`);if(i?.length!==t)throw new Error(`parquet decompressed page length ${i?.length} does not match header ${t}`);return i}function yn(e,t,n){let i={view:new DataView(e.buffer,e.byteOffset,e.byteLength),offset:0},{type:o,element:f,schemaPath:s,codec:l,compressors:u}=n,c=t.data_page_header_v2;if(!c)throw new Error("parquet data page header v2 is undefined");let a=Ir(i,c,s);i.offset=c.repetition_levels_byte_length;let d=xr(i,c,s),p=t.uncompressed_page_size-c.definition_levels_byte_length-c.repetition_levels_byte_length,m=e.subarray(i.offset);c.is_compressed!==!1&&p&&(m=Ge(m,p,l,u));let h=new DataView(m.buffer,m.byteOffset,m.byteLength),y={view:h,offset:0},_,g=c.num_values-c.num_nulls;if(c.encoding==="PLAIN")_=Ee(y,o,g,f.type_length);else if(c.encoding==="RLE")_=new Array(g),H(y,1,_),_=_.map(w=>!!w);else if(c.encoding==="PLAIN_DICTIONARY"||c.encoding==="RLE_DICTIONARY"){let w=h.getUint8(y.offset++);_=new Array(g),H(y,w,_,p-1)}else if(c.encoding==="DELTA_BINARY_PACKED")_=o==="INT32"?new Int32Array(g):new BigInt64Array(g),ue(y,g,_);else if(c.encoding==="DELTA_LENGTH_BYTE_ARRAY")_=new Array(g),ht(y,g,_);else if(c.encoding==="DELTA_BYTE_ARRAY")_=new Array(g),gt(y,g,_);else if(c.encoding==="BYTE_STREAM_SPLIT")_=_t(y,g,o,f.type_length);else if(c.encoding==="ALP")_=mt(y,g,o);else throw new Error(`parquet unsupported encoding: ${c.encoding}`);return{definitionLevels:d,repetitionLevels:a,dataPage:_}}function Ir(e,t,n){let r=tt(n);if(!r)return[];let i=new Array(t.num_values);return H(e,je(r),i,t.repetition_levels_byte_length),i}function xr(e,t,n){let r=_e(n);if(r){let i=new Array(t.num_values);return H(e,je(r),i,t.definition_levels_byte_length),i}}function je(e){return 32-Math.clz32(e)}function yt(e,{groupStart:t,selectStart:n,selectEnd:r},i,o){let{pathInSchema:f,schemaPath:s}=i,l=nt(s),u=[],c,a,d=0,p=0,m=o&&(()=>{a&&o({pathInSchema:f,columnData:a,rowStart:t+d-a.length,rowEnd:t+d})});for(;(l?d<r:e.offset<e.view.byteLength-1)&&!(e.offset>=e.view.byteLength-1);){let h=br(e);if(h.type==="DICTIONARY_PAGE"){let{data:y}=wn(e,h,i,c,void 0,0);y&&(c=Qe(y,i))}else{let y=a?.length||0,_=wn(e,h,i,c,a,n-d);_.skipped?(u.length||(p+=_.skipped),d+=_.skipped):_.data&&a===_.data?d+=_.data.length-y:_.data&&_.data.length&&(m?.(),u.push(_.data),d+=_.data.length,a=_.data)}}return m?.(),{data:u,skipped:p}}function wn(e,t,n,r,i,o){let{type:f,element:s,schemaPath:l,codec:u,compressors:c}=n,a=new Uint8Array(e.view.buffer,e.view.byteOffset+e.offset,t.compressed_page_size);if(e.offset+=t.compressed_page_size,t.type==="DATA_PAGE"){let d=t.data_page_header;if(!d)throw new Error("parquet data page header is undefined");if(o>d.num_values&&nt(l))return{skipped:d.num_values};let p=Ge(a,Number(t.uncompressed_page_size),u,c),{definitionLevels:m,repetitionLevels:h,dataPage:y}=_n(p,d,n),_=Je(y,r,d.encoding,n),g=Array.isArray(i)?i:[];return{skipped:0,data:pt(g,m,h,_,l)}}else if(t.type==="DATA_PAGE_V2"){let d=t.data_page_header_v2;if(!d)throw new Error("parquet data page header v2 is undefined");if(o>d.num_rows)return{skipped:d.num_rows};let{definitionLevels:p,repetitionLevels:m,dataPage:h}=yn(a,t,n),y=Je(h,r,d.encoding,n),_=Array.isArray(i)?i:[];return{skipped:0,data:pt(_,p,m,y,l)}}else if(t.type==="DICTIONARY_PAGE"){let d=t.dictionary_page_header;if(!d)throw new Error("parquet dictionary page header is undefined");let p=Ge(a,Number(t.uncompressed_page_size),u,c),m={view:new DataView(p.buffer,p.byteOffset,p.byteLength),offset:0};return{skipped:0,data:Ee(m,f,d.num_values,s.type_length)}}else throw new Error(`parquet unsupported page type: ${t.type}`)}function br(e){let t=Y(e),n=Se[t.field_1],r=t.field_2,i=t.field_3,o=t.field_4,f=t.field_5&&{num_values:t.field_5.field_1,encoding:z[t.field_5.field_2],definition_level_encoding:z[t.field_5.field_3],repetition_level_encoding:z[t.field_5.field_4],statistics:An(t.field_5.field_5)},s=t.field_6,l=t.field_7&&{num_values:t.field_7.field_1,encoding:z[t.field_7.field_2],is_sorted:t.field_7.field_3},u=t.field_8&&{num_values:t.field_8.field_1,num_nulls:t.field_8.field_2,num_rows:t.field_8.field_3,encoding:z[t.field_8.field_4],definition_levels_byte_length:t.field_8.field_5,repetition_levels_byte_length:t.field_8.field_6,is_compressed:t.field_8.field_7===void 0?!0:t.field_8.field_7,statistics:An(t.field_8.field_8)};return{type:n,uncompressed_page_size:r,compressed_page_size:i,crc:o,data_page_header:f,index_page_header:s,dictionary_page_header:l,data_page_header_v2:u}}function An(e){return e&&{max:e.field_1,min:e.field_2,null_count:e.field_3,distinct_count:e.field_4,max_value:e.field_5,min_value:e.field_6,is_max_value_exact:e.field_7,is_min_value_exact:e.field_8}}function En(e,{metadata:t},n){let r=[],i=C(t);for(let o of n.chunks){let{path_in_schema:f}=o.columnMetadata,s=et(i,f),l={pathInSchema:f,element:s[s.length-1].element,schemaPath:s,...e,...o.columnMetadata,parsers:{...V,...e.parsers}},{startByte:u,endByte:c}=o.range;"pageLocations"in o?r.push({pathInSchema:f,data:vn(e,n,o,o.pageLocations,l)}):"offsetIndex"in o?r.push({pathInSchema:f,data:Promise.resolve(e.file.slice(o.offsetIndex.startByte,o.offsetIndex.endByte)).then(a=>{let d=we({view:new DataView(a),offset:0}).page_locations;return vn(e,n,o,d,l)})}):r.push({pathInSchema:f,data:Promise.resolve(e.file.slice(u,c)).then(a=>{let d={view:new DataView(a),offset:0};return yt(d,n,l,e.onPage)})})}return{groupStart:n.groupStart,groupRows:n.groupRows,selectStart:n.selectStart,selectEnd:n.selectEnd,asyncColumns:r}}async function vn(e,t,n,r,i){let{data_page_offset:o,dictionary_page_offset:f}=n.columnMetadata,{selectStart:s,selectEnd:l}=t,{startByte:u,endByte:c}=n.range,a=-1,d=f||o<r[0].offset;for(let g=0;g<r.length;g++){let w=r[g],E=Number(w.first_row_index),v=g+1<r.length?Number(r[g+1].first_row_index):t.groupRows;a<0&&v>s&&(u=Number(w.offset),a=E),E<l&&(c=Number(w.offset)+w.compressed_page_size)}a<0&&(a=0);let p;if(d&&a){let g=Number(r[0].offset)-n.range.startByte,[w,E]=await Promise.all([e.file.slice(n.range.startByte,Number(r[0].offset)),e.file.slice(u,c)]),v=new Uint8Array(g+E.byteLength);v.set(new Uint8Array(w,0,g)),v.set(new Uint8Array(E),g),p=new DataView(v.buffer)}else d?p=new DataView(await e.file.slice(n.range.startByte,c)):p=new DataView(await e.file.slice(u,c));let m={view:p,offset:0},h=a?{...t,groupStart:t.groupStart+a,selectStart:t.selectStart-a,selectEnd:t.selectEnd-a}:t,{data:y,skipped:_}=yt(m,h,i,e.onPage);return{data:y,skipped:a+_}}async function wt({asyncColumns:e},t,n,r,i){let o=await Promise.all(e.map(a=>a.data.then(({skipped:d,data:p})=>({skipped:d,data:at(p)})))),f=n-t;if(i==="object"){let a=Array(f);for(let d=0;d<f;d++){let p={};for(let m=0;m<e.length;m++){let{data:h,skipped:y}=o[m];p[e[m].pathInSchema[0]]=h[t+d-y]}a[d]=p}return a}let s=e.map(a=>a.pathInSchema[0]).filter(a=>!r||r.includes(a)),l=r??s,u=l.map(a=>e.findIndex(d=>d.pathInSchema[0]===a)),c=Array(f);for(let a=0;a<f;a++){let d=Array(e.length);for(let p=0;p<l.length;p++){let m=u[p];if(m<0)throw new Error(`parquet column not found: ${l[p]}`);let{data:h,skipped:y}=o[m];d[p]=h[t+a-y]}c[a]=d}return c}function At(e,t,n){let{asyncColumns:r}=e,i={...V,...n},o=[];for(let f of t.children)if(f.children.length){let s=r.filter(l=>l.pathInSchema[0]===f.element.name);if(!s.length)continue;o.push({pathInSchema:f.path,data:(async()=>{let l=await Promise.all(s.map(m=>m.data)),u=new Map,c=l.map(({data:m})=>at(m)),a=Math.max(e.selectStart??0,...l.map(m=>m.skipped)),d=Math.min(e.selectEnd??1/0,...l.map((m,h)=>m.skipped+c[h].length));for(let m=0;m<s.length;m++){let h=a-l[m].skipped,y=Math.max(0,d-a);u.set(s[m].pathInSchema.join("."),c[m].slice(h,h+y))}ce(u,f,i);let p=u.get(f.element.name);if(!p)throw new Error("parquet column data not assembled");return{data:[p],skipped:a}})()})}else{let s=r.find(l=>l.pathInSchema[0]===f.element.name);s&&o.push(s)}return{...e,asyncColumns:o}}async function In(e){let t=await Tr(e);return{options:t,plan:Qt(t)}}async function Tr(e){let t=e.metadata??await ye(e.file,e),n=C(t).children.map(f=>f.element.name),i=Fe(e.filter).filter(f=>!n.includes(f));if(i.length)throw new Error(`parquet filter columns not found: ${i.join(", ")}`);if(e.columns){let f=e.columns.filter(s=>!n.includes(s));if(f.length)throw new Error(`parquet column not found: ${f[0]}`)}let o={...e,metadata:t};return o=await Lr(o),o=await Rr(o),o}function xn(e,t){let n={...e,file:lt(e.file,t)};return t.groups.map(r=>En(n,t,r))}async function Lr(e){if(!e.useBloomFilters||!e.filter||!e.metadata)return e;let t=C(e.metadata),n={};for(let i of t.children)n[i.element.name]=i.element;let r=await tn({file:e.file,metadata:e.metadata,filter:e.filter,filterStrict:e.filterStrict});return{...e,bloomFiltersByGroup:r,schemaElements:n}}async function Rr(e){if(!e.usePageIndex||!e.filter||!e.metadata)return e;let{pageRangesByGroup:t,pageLocationsByGroup:n}=await nn({file:e.file,metadata:e.metadata,filter:e.filter,filterStrict:e.filterStrict,rowStart:e.rowStart,rowEnd:e.rowEnd,columns:e.columns,bloomFiltersByGroup:e.bloomFiltersByGroup,schemaElements:e.schemaElements,parsers:e.parsers});return{...e,pageRangesByGroup:t,pageLocationsByGroup:n}}var bn=Symbol("rowIndex");async function Tn(e){e.metadata??=await ye(e.file,e);let{rowStart:t=0,rowEnd:n,columns:r,onChunk:i,onComplete:o,rowFormat:f,filter:s,filterStrict:l=!0}=e;if(s&&f!=="object")throw new Error('parquet filter requires rowFormat: "object"');if(e.includeRowIndex&&f!=="object")throw new Error('parquet includeRowIndex requires rowFormat: "object"');let u=Fe(s),c=r;if(r&&u.length){let g=new Set(r),w=u.filter(E=>!g.has(E));w.length&&(c=[...r,...w])}let a=c===r?e:{...e,columns:c},d=await In(a),p=d.options,m=c!==r,h=xn(p,d.plan);if(!o&&!i){await vt(h);return}if(!p.metadata)throw new Error("parquet requires metadata");let y=C(p.metadata),_=h.map(g=>At(g,y,e.parsers));if(i)for(let g of _)for(let w of g.asyncColumns)w.data.then(({data:E,skipped:v})=>{let A=g.groupStart+v;for(let x of E)i({columnName:w.pathInSchema[0],columnData:x,rowStart:A,rowEnd:A+x.length}),A+=x.length},()=>{});if(o){await vt(_);let g=[];for(let w of _){let E=w.selectStart??Math.max(t-w.groupStart,0),v=w.selectEnd??Math.min((n??1/0)-w.groupStart,w.groupRows),A=f==="object"?await wt(w,E,v,c,"object"):await wt(w,E,v,r,"array");if(e.includeRowIndex)for(let x=0;x<A.length;x++)Object.defineProperty(A[x],bn,{value:w.groupStart+E+x});if(s){for(let x of A)if(J(x,s,l)){if(m&&r)for(let L of u)r.includes(L)||delete x[L];g.push(x)}}else st(g,A)}o(g)}else await vt(_)}async function vt(e){let t=e.flatMap(i=>i.asyncColumns.map(o=>o.data)),r=(await Promise.allSettled(t)).find(i=>i.status==="rejected");if(r)throw r.reason}function Et(e){return new Promise((t,n)=>{Tn({...e,rowFormat:"object",onComplete:t}).catch(n)})}var Br=ArrayBuffer,S=Uint8Array,ze=Uint16Array,Sr=Int16Array;var Ve=Int32Array,It=function(e,t,n){if(S.prototype.slice)return S.prototype.slice.call(e,t,n);(t==null||t<0)&&(t=0),(n==null||n>e.length)&&(n=e.length);var r=new S(n-t);return r.set(e.subarray(t,n)),r},xe=function(e,t,n,r){if(S.prototype.fill)return S.prototype.fill.call(e,t,n,r);for((n==null||n<0)&&(n=0),(r==null||r>e.length)&&(r=e.length);n<r;++n)e[n]=t;return e},Nr=function(e,t,n,r){if(S.prototype.copyWithin)return S.prototype.copyWithin.call(e,t,n,r);for((n==null||n<0)&&(n=0),(r==null||r>e.length)&&(r=e.length);n<r;)e[t++]=e[n++]};var Or=["invalid zstd data","window size too large (>2046MB)","invalid block type","FSE accuracy too high","match distance too far back","unexpected EOF"],N=function(e,t,n){var r=new Error(t||Or[e]);if(r.code=e,Error.captureStackTrace&&Error.captureStackTrace(r,N),!n)throw r;return r},Ln=function(e,t,n){for(var r=0,i=0;r<n;++r)i|=e[t++]<<(r<<3);return i},Pr=function(e,t){return(e[t]|e[t+1]<<8|e[t+2]<<16|e[t+3]<<24)>>>0},Ur=function(e,t){var n=e[0]|e[1]<<8|e[2]<<16;if(n==3126568&&e[3]==253){var r=e[4],i=r>>5&1,o=r>>2&1,f=r&3,s=r>>6;r&8&&N(0);var l=6-i,u=f==3?4:f,c=Ln(e,l,u);l+=u;var a=s?1<<s:i,d=Ln(e,l,a)+(s==1&&256),p=d;if(!i){var m=1<<10+(e[5]>>3);p=m+(m>>3)*(e[5]&7)}p>2145386496&&N(1);var h=new S((t==1?d||p:t?0:p)+12);return h[0]=1,h[4]=4,h[8]=8,{b:l+a,y:0,l:0,d:c,w:t&&t!=1?t:h.subarray(12),e:p,o:new Ve(h.buffer,0,3),u:d,c:o,m:Math.min(131072,p)}}else if((n>>4|e[3]<<20)==25481893)return Pr(e,4)+8;N(0)},ie=function(e){for(var t=0;1<<t<=e;++t);return t-1},be=function(e,t,n){var r=(t<<3)+4,i=(e[t]&15)+5;i>n&&N(3);for(var o=1<<i,f=o,s=-1,l=-1,u=-1,c=o,a=new Br(512+(o<<2)),d=new Sr(a,0,256),p=new ze(a,0,256),m=new ze(a,512,o),h=512+(o<<1),y=new S(a,h,o),_=new S(a,h+o);s<255&&f>0;){var g=ie(f+1),w=r>>3,E=(1<<g+1)-1,v=(e[w]|e[w+1]<<8|e[w+2]<<16)>>(r&7)&E,A=(1<<g)-1,x=E-f-1,L=v&A;if(L<x?(r+=g,v=L):(r+=g+1,v>A&&(v-=x)),d[++s]=--v,v==-1?(f+=v,y[--c]=s):f-=v,!v)do{var T=r>>3;l=(e[T]|e[T+1]<<8)>>(r&7)&3,r+=2,s+=l}while(l==3)}(s>255||f)&&N(0);for(var B=0,P=(o>>1)+(o>>3)+3,M=o-1,R=0;R<=s;++R){var b=d[R];if(b<1){p[R]=-b;continue}for(u=0;u<b;++u){y[B]=R;do B=B+P&M;while(B>=c)}}for(B&&N(0),u=0;u<o;++u){var I=p[y[u]]++,O=_[u]=i-ie(I);m[u]=(I<<O)-o}return[r+7>>3,{b:i,s:y,n:_,t:m}]},Mr=function(e,t){var n=0,r=-1,i=new S(292),o=e[t],f=i.subarray(0,256),s=i.subarray(256,268),l=new ze(i.buffer,268);if(o<128){var u=be(e,t+1,6),c=u[0],a=u[1];t+=o;var d=c<<3,p=e[t];p||N(0);for(var m=0,h=0,y=a.b,_=y,g=(++t<<3)-8+ie(p);g-=y,!(g<d);){var w=g>>3;if(m+=(e[w]|e[w+1]<<8)>>(g&7)&(1<<y)-1,f[++r]=a.s[m],g-=_,g<d)break;w=g>>3,h+=(e[w]|e[w+1]<<8)>>(g&7)&(1<<_)-1,f[++r]=a.s[h],y=a.n[m],m=a.t[m],_=a.n[h],h=a.t[h]}++r>255&&N(0)}else{for(r=o-127;n<r;n+=2){var E=e[++t];f[n]=E>>4,f[n+1]=E&15}++t}var v=0;for(n=0;n<r;++n){var A=f[n];A>11&&N(0),v+=A&&1<<A-1}var x=ie(v)+1,L=1<<x,T=L-v;for(T&T-1&&N(0),f[r++]=ie(T)+1,n=0;n<r;++n){var A=f[n];++s[f[n]=A&&x+1-A]}var B=new S(L<<1),P=B.subarray(0,L),M=B.subarray(L);for(l[x]=0,n=x;n>0;--n){var R=l[n];xe(M,n,R,l[n-1]=R+s[n]*(1<<x-n))}for(l[0]!=L&&N(0),n=0;n<r;++n){var b=f[n];if(b){var I=l[b];xe(P,n,I,l[b]=I+(1<<x-b))}}return[t,{n:M,b:x,s:P}]},Dr=be(new S([81,16,99,140,49,198,24,99,12,33,196,24,99,102,102,134,70,146,4]),0,6)[1],$r=be(new S([33,20,196,24,99,140,33,132,16,66,8,33,132,16,66,8,33,68,68,68,68,68,68,68,68,36,9]),0,6)[1],Fr=be(new S([32,132,16,66,102,70,68,68,68,68,36,73,2]),0,5)[1],Rn=function(e,t){for(var n=e.length,r=new Ve(n),i=0;i<n;++i)r[i]=t,t+=1<<e[i];return r},xt=new S(new Ve([0,0,0,0,16843009,50528770,134678020,202050057,269422093]).buffer,0,36),Cr=Rn(xt,0),bt=new S(new Ve([0,0,0,0,0,0,0,0,16843009,50528770,117769220,185207048,252579084,16]).buffer,0,53),qr=Rn(bt,3),Ie=function(e,t,n){var r=e.length,i=t.length,o=e[r-1],f=(1<<n.b)-1,s=-n.b;o||N(0);for(var l=0,u=n.b,c=(r<<3)-8+ie(o)-u,a=-1;c>s&&a<i;){var d=c>>3,p=(e[d]|e[d+1]<<8|e[d+2]<<16)>>(c&7);l=(l<<u|p)&f,t[++a]=n.s[l],c-=u=n.n[l]}(c!=s||a+1!=i)&&N(0)},kr=function(e,t,n){var r=6,i=t.length,o=i+3>>2,f=o<<1,s=o+f;Ie(e.subarray(r,r+=e[0]|e[1]<<8),t.subarray(0,o),n),Ie(e.subarray(r,r+=e[2]|e[3]<<8),t.subarray(o,f),n),Ie(e.subarray(r,r+=e[4]|e[5]<<8),t.subarray(f,s),n),Ie(e.subarray(r),t.subarray(s),n)},Yr=function(e,t,n){var r,i=t.b,o=e[i],f=o>>1&3;t.l=o&1;var s=o>>3|e[i+1]<<5|e[i+2]<<13,l=(i+=3)+s;if(f==1)return i>=e.length?void 0:(t.b=i+1,n?(xe(n,e[i],t.y,t.y+=s),n):xe(new S(s),e[i]));if(!(l>e.length)){if(f==0)return t.b=l,n?(n.set(e.subarray(i,l),t.y),t.y+=s,n):It(e,i,l);if(f==2){var u=e[i],c=u&3,a=u>>2&3,d=u>>4,p=0,m=0;c<2?a&1?d|=e[++i]<<4|(a&2&&e[++i]<<12):d=u>>3:(m=a,a<2?(d|=(e[++i]&63)<<4,p=e[i]>>6|e[++i]<<2):a==2?(d|=e[++i]<<4|(e[++i]&3)<<12,p=e[i]>>2|e[++i]<<6):(d|=e[++i]<<4|(e[++i]&63)<<12,p=e[i]>>6|e[++i]<<2|e[++i]<<10)),++i;var h=n?n.subarray(t.y,t.y+t.m):new S(t.m),y=h.length-d;if(c==0)h.set(e.subarray(i,i+=d),y);else if(c==1)xe(h,e[i++],y);else{var _=t.h;if(c==2){var g=Mr(e,i);p+=i-(i=g[0]),t.h=_=g[1]}else _||N(0);(m?kr:Ie)(e.subarray(i,i+=p),h.subarray(y),_)}var w=e[i++];if(w){w==255?w=(e[i++]|e[i++]<<8)+32512:w>127&&(w=w-128<<8|e[i++]);var E=e[i++];E&3&&N(0);for(var v=[$r,Fr,Dr],A=2;A>-1;--A){var x=E>>(A<<1)+2&3;if(x==1){var L=new S([0,0,e[i++]]);v[A]={s:L.subarray(2,3),n:L.subarray(0,1),t:new ze(L.buffer,0,1),b:0}}else x==2?(r=be(e,i,9-(A&1)),i=r[0],v[A]=r[1]):x==3&&(t.t||N(0),v[A]=t.t[A])}var T=t.t=v,B=T[0],P=T[1],M=T[2],R=e[l-1];R||N(0);var b=(l<<3)-8+ie(R)-M.b,I=b>>3,O=0,F=(e[I]|e[I+1]<<8)>>(b&7)&(1<<M.b)-1;I=(b-=P.b)>>3;var q=(e[I]|e[I+1]<<8)>>(b&7)&(1<<P.b)-1;I=(b-=B.b)>>3;var k=(e[I]|e[I+1]<<8)>>(b&7)&(1<<B.b)-1;for(++w;--w;){var Z=M.s[F],Q=M.n[F],oe=B.s[k],Te=B.n[k],Le=P.s[q],X=P.n[q];I=(b-=Le)>>3;var de=1<<Le,j=de+((e[I]|e[I+1]<<8|e[I+2]<<16|e[I+3]<<24)>>>(b&7)&de-1);I=(b-=bt[oe])>>3;var pe=qr[oe]+((e[I]|e[I+1]<<8|e[I+2]<<16)>>(b&7)&(1<<bt[oe])-1);I=(b-=xt[Z])>>3;var Re=Cr[Z]+((e[I]|e[I+1]<<8|e[I+2]<<16)>>(b&7)&(1<<xt[Z])-1);if(I=(b-=Q)>>3,F=M.t[F]+((e[I]|e[I+1]<<8)>>(b&7)&(1<<Q)-1),I=(b-=Te)>>3,k=B.t[k]+((e[I]|e[I+1]<<8)>>(b&7)&(1<<Te)-1),I=(b-=X)>>3,q=P.t[q]+((e[I]|e[I+1]<<8)>>(b&7)&(1<<X)-1),j>3)t.o[2]=t.o[1],t.o[1]=t.o[0],t.o[0]=j-=3;else{var Be=j-(Re!=0);Be?(j=Be==3?t.o[0]-1:t.o[Be],Be>1&&(t.o[2]=t.o[1]),t.o[1]=t.o[0],t.o[0]=j):j=t.o[0]}for(var A=0;A<Re;++A)h[O+A]=h[y+A];O+=Re,y+=Re;var me=O-j;if(me<0){var he=-me,Sn=t.e+me;he>pe&&(he=pe);for(var A=0;A<he;++A)h[O+A]=t.w[Sn+A];O+=he,pe-=he,me=0}for(var A=0;A<pe;++A)h[O+A]=h[me+A];O+=pe}if(O!=y)for(;y<h.length;)h[O++]=h[y++];else O=h.length;n?t.y+=O:h=It(h,0,O)}else if(n){if(t.y+=d,y)for(var A=0;A<d;++A)h[A]=h[y+A]}else y&&(h=It(h,y));return t.b=l,h}N(2)}},Gr=function(e,t){if(e.length==1)return e[0];for(var n=new S(t),r=0,i=0;r<e.length;++r){var o=e[r];n.set(o,i),i+=o.length}return n};function Bn(e,t){for(var n=[],r=+!t,i=0,o=0;e.length;){var f=Ur(e,r||t);if(typeof f=="object"){for(r?(t=null,f.w.length==f.u&&(n.push(t=f.w),o+=f.u)):(n.push(t),f.e=0);!f.l;){var s=Yr(e,f,t);s||N(5),t?f.e=f.y:(n.push(s),o+=s.length,Nr(f.w,0,s.length),f.w.set(s,f.w.length-s.length))}i=f.b+f.c*4}else i=f;e=e.subarray(i)}return Gr(n,o)}var jr={ZSTD:(e,t)=>Bn(e,new Uint8Array(t))};function zr(e){if(typeof e=="bigint")return Number(e);if(e instanceof Date){if(isNaN(e))return null;let t=e.toISOString();return t.slice(11,23)==="00:00:00.000"?t.slice(0,10):t}return e===void 0?null:e}async function Vr(e,t){e&&e.buffer&&!(e instanceof ArrayBuffer)&&(e=e.buffer.slice(e.byteOffset,e.byteOffset+e.byteLength));let n={file:e,compressors:jr};if(t){let i=te(e),o=new Set(i.schema.map(f=>f.name));n.metadata=i,n.columns=t.filter(f=>o.has(f))}let r=await Et(n);for(let i=0;i<r.length;i++){let o=r[i];for(let f in o)o[f]=zr(o[f])}return r}function Wr(e){return Number(te(e).num_rows)}function Hr(e){return te(e).schema.slice(1).map(t=>t.name)}return Dn(Zr);})();
@@ -3907,11 +4100,13 @@ globalThis.HYPARQUET=HYPARQUET;if(typeof module!=='undefined'&&module.exports)mo
 <script id="engine-src">/* NBA DK Sim Lab engine. Possession-level rotation simulation. No deps, no DOM. */
 (function (root) {
   'use strict';
-  var VERSION = '2.0.0';
+  var VERSION = '2.1.0';
   // Parameters live in src/config.js (one source). In node the config next to this file is used, so a copy of the engine in another folder runs
   // with the config copied beside it; in the page and in the worker config.js is loaded first.
   var CFG = (typeof module !== 'undefined' && module.exports && typeof require === 'function') ? require('./config.js') : root.NBAConfig;
   if (!CFG || !CFG.engine) throw new Error('NBAConfig missing: load config.js before engine.js');
+  var SOLVER = (typeof module !== 'undefined' && module.exports && typeof require === 'function') ? require('./solver.js') : root.NBASolver;
+  if (!SOLVER || !SOLVER.make) throw new Error('NBASolver missing: load solver.js before engine.js');
   var PARAMS = CFG.engine;
   var BACKTEST = /*BT*/{"window": ["2025-12-01", "2026-11-09"], "sampling": "every game date, regular season, 300 sims per game", "filter": "players with projected minutes >= 10 and prior history", "oracleActives": {"n": 21489, "nDates": 145, "minutesMAE": 4.487, "minutesMAE_last5": 5.201, "minutesMAE_lastGame": 5.927, "minutesMAE_seasonAvg": 5.436, "fpMAE": 7.584, "fpRMSE": 9.607, "fpBias": 0.174, "fpCorr": 0.7391, "fpMAE_seasonAvg": 8.229, "fpMAE_last10": 8.196, "fpMAE_rateXlast5min": 8.105, "fpRMSE_seasonAvg": 10.532, "fpRMSE_last10": 10.465, "fpRMSE_rateXlast5min": 10.358, "coverageBelow": {"p10": 0.096, "p25": 0.248, "p50": 0.489, "p75": 0.755, "p90": 0.909}, "inside_p10_p90": 0.813, "biasByProjTier": {"proj<15": 0.607, "proj15-25": 0.113, "proj25-35": -0.185, "proj35-45": 0.298, "proj45+": 0.063, "proj35+": 0.239}}, "noNews": {"n": 21344, "nDates": 145, "minutesMAE": 7.41, "minutesMAE_last5": 7.402, "minutesMAE_lastGame": 7.766, "minutesMAE_seasonAvg": 7.624, "fpMAE": 9.778, "fpRMSE": 12.713, "fpBias": 0.176, "fpCorr": 0.5863, "fpMAE_seasonAvg": 10.314, "fpMAE_last10": 10.327, "fpMAE_rateXlast5min": 10.185, "fpRMSE_seasonAvg": 13.67, "fpRMSE_last10": 13.681, "fpRMSE_rateXlast5min": 13.486, "coverageBelow": {"p10": 0.111, "p25": 0.249, "p50": 0.456, "p75": 0.715, "p90": 0.881}, "inside_p10_p90": 0.771, "biasByProjTier": {"proj<15": -0.124, "proj15-25": -0.508, "proj25-35": 0.776, "proj35-45": 1.965, "proj45+": 2.772, "proj35+": 2.125}}, "games": {"n": 1086, "totalMAE": 15.32, "totalBias": 2.08, "marginMAE": 11.08, "nSpread": 1085, "spreadMarginMAE": 11.07, "marginSdSim": 14.16, "marginSdActualVsSpread": 14.21, "subWindowsPerTeam": 10.29, "pOTsim": 0.0377}, "earlySeason": {"definition": "team has played fewer than 15 games this season; covers Oct 21 to about Nov 20 2025 and Oct 20 to Nov 9 2026", "oracleActives": {"n": 7405, "nDates": 54, "dates": ["2025-10-21", "2026-11-09"], "minutesMAE": 4.408, "minutesMAE_last5": 5.375, "fpMAE": 7.622, "fpRMSE": 9.734, "fpBias": 0.066, "fpCorr": 0.7551, "fpMAE_seasonAvg": 8.149, "fpMAE_last10": 8.456, "fpMAE_rateXlast5min": 8.332, "inside_p10_p90": 0.811, "biasByProjTier": {"proj<15": 0.608, "proj15-25": 0.501, "proj25-35": -0.552, "proj35-45": -1.053, "proj45+": -0.528, "proj35+": -0.918}, "minBiasByProjTier": {"proj<15": -0.152, "proj15-25": 0.071, "proj25-35": -0.1, "proj35-45": -0.383, "proj45+": 0.053, "proj35+": -0.27}, "seasonAvg34plus_minBias": -0.038, "seasonAvg34plus_n": 695}, "noNews": {"n": 7140, "nDates": 54, "dates": ["2025-10-21", "2026-11-09"], "minutesMAE": 7.19, "minutesMAE_last5": 7.473, "fpMAE": 9.631, "fpRMSE": 12.573, "fpBias": 0.139, "fpCorr": 0.6215, "fpMAE_seasonAvg": 10.059, "fpMAE_last10": 10.371, "fpMAE_rateXlast5min": 10.291, "inside_p10_p90": 0.779, "biasByProjTier": {"proj<15": -0.061, "proj15-25": -0.17, "proj25-35": 0.62, "proj35-45": 0.479, "proj45+": 1.149, "proj35+": 0.626}, "minBiasByProjTier": {"proj<15": -0.63, "proj15-25": -0.191, "proj25-35": 1.138, "proj35-45": 0.854, "proj45+": 1.716, "proj35+": 1.043}, "seasonAvg34plus_minBias": -2.039, "seasonAvg34plus_n": 673}}, "recent2026_27": {"definition": "most recent period, 2026-27 dates only (2026-10-20 to 2026-11-09). Parameters were tuned on windows that include these dates; this is not a true holdout", "oracleActives": {"n": 3037, "nDates": 20, "dates": ["2026-10-20", "2026-11-09"], "minutesMAE": 4.387, "minutesMAE_last5": 5.51, "fpMAE": 7.512, "fpRMSE": 9.515, "fpBias": 0.386, "fpCorr": 0.7551, "fpMAE_seasonAvg": 8.262, "fpMAE_last10": 8.561, "fpMAE_rateXlast5min": 8.391, "inside_p10_p90": 0.815, "biasByProjTier": {"proj<15": 0.601, "proj15-25": 0.86, "proj25-35": -0.083, "proj35-45": -0.678, "proj45+": 0.513, "proj35+": -0.409}, "minBiasByProjTier": {"proj<15": -0.382, "proj15-25": 0.24, "proj25-35": 0.004, "proj35-45": -0.471, "proj45+": -0.057, "proj35+": -0.377}, "seasonAvg34plus_minBias": 0.03, "seasonAvg34plus_n": 252}, "noNews": {"n": 2902, "nDates": 20, "dates": ["2026-10-20", "2026-11-09"], "minutesMAE": 7.223, "minutesMAE_last5": 7.537, "fpMAE": 9.595, "fpRMSE": 12.398, "fpBias": 0.518, "fpCorr": 0.6147, "fpMAE_seasonAvg": 10.017, "fpMAE_last10": 10.35, "fpMAE_rateXlast5min": 10.233, "inside_p10_p90": 0.776, "biasByProjTier": {"proj<15": 0.032, "proj15-25": 0.223, "proj25-35": 0.879, "proj35-45": 1.629, "proj45+": 2.551, "proj35+": 1.808}, "minBiasByProjTier": {"proj<15": -0.98, "proj15-25": 0.033, "proj25-35": 1.19, "proj35-45": 1.086, "proj45+": 2.336, "proj35+": 1.329}, "seasonAvg34plus_minBias": -2.22, "seasonAvg34plus_n": 244}}, "inSampleNote": "oracleActives, noNews, earlySeason and recent2026_27 blocks are in-sample for the parameters tuned in rounds 1 and 2. round3.holdout is later in time than the round 3 fit window", "note": "oracle = actual actives and starters known. noNews = roster guessed from last 5 team games, no injury feed. Live accuracy sits between and depends on news quality. Salaries in backtest are a proxy (200 x last-10 FP).", "round3": {"definition": "train = 2025-12-01 to 2026-03-31, holdout = 2026-04-01 to 2026-11-09 (end of 2025-26 plus 2026-27). Oracle actives, every date, 1000 sims per game. Round 3 parameters were selected on train-window metrics from every-3rd-date runs; holdout numbers were printed during tuning, so the holdout is later in time but not blind.", "holdout": {"before_v1_1": {"n": 4718, "nGames": 250, "fpMAE": 7.812, "fpRMSE": 9.946, "fpBias": 0.28, "fpMAE_seasonAvg": 8.928, "fpMAE_last10": 8.97, "fpMAE_rateXlast5min": 8.86, "minutesMAE": 4.67, "minutesMAE_last5": 5.807, "below_p10": 0.098, "above_p90": 0.088, "above_p95": 0.037, "above_p99": 0.006, "inside_p10_p90": 0.814, "blowoutSim": 0.225, "blowoutActual": 0.284, "otSim": 0.025, "otActual": 0.04, "marginMAE": 11.15, "paceMAE": 3.64, "tailByTier": {"<15": {"n": 1049, "bias": -0.18, "below_p10": 0.074, "above_p90": 0.099, "above_p95": 0.047, "above_p99": 0.008}, "15-25": {"n": 1641, "bias": 0.32, "below_p10": 0.108, "above_p90": 0.09, "above_p95": 0.04, "above_p99": 0.007}, "25-35": {"n": 1262, "bias": 0.42, "below_p10": 0.096, "above_p90": 0.081, "above_p95": 0.029, "above_p99": 0.004}, "35-45": {"n": 590, "bias": 0.25, "below_p10": 0.108, "above_p90": 0.086, "above_p95": 0.032, "above_p99": 0.007}, "45+": {"n": 176, "bias": 1.86, "below_p10": 0.136, "above_p90": 0.063, "above_p95": 0.028, "above_p99": 0.006}}, "spreadBands": [{"band": "0-3", "n": 52, "market": 1.89, "sim": 1.61, "actual": 1.52, "simBlow": 0.163, "actBlow": 0.212}, {"band": "3-6", "n": 63, "market": 4.34, "sim": 3.75, "actual": 7.86, "simBlow": 0.178, "actBlow": 0.238}, {"band": "6-9", "n": 51, "market": 7.23, "sim": 6.44, "actual": 8.25, "simBlow": 0.203, "actBlow": 0.275}, {"band": "9-12", "n": 29, "market": 10.33, "sim": 9.29, "actual": 14.97, "simBlow": 0.248, "actBlow": 0.241}, {"band": "12-99", "n": 55, "market": 15.64, "sim": 13.66, "actual": 18.11, "simBlow": 0.344, "actBlow": 0.436}]}, "after_v1_2": {"n": 4872, "nGames": 250, "fpMAE": 7.76, "fpRMSE": 9.87, "fpBias": 0.068, "fpMAE_seasonAvg": 8.879, "fpMAE_last10": 8.92, "fpMAE_rateXlast5min": 8.791, "minutesMAE": 4.673, "minutesMAE_last5": 5.831, "below_p10": 0.098, "above_p90": 0.093, "above_p95": 0.043, "above_p99": 0.007, "inside_p10_p90": 0.809, "blowoutSim": 0.244, "blowoutActual": 0.284, "otSim": 0.038, "otActual": 0.04, "marginMAE": 10.99, "paceMAE": 3.63, "tailByTier": {"<15": {"n": 1149, "bias": 0.26, "below_p10": 0.067, "above_p90": 0.087, "above_p95": 0.047, "above_p99": 0.006}, "15-25": {"n": 1794, "bias": 0.1, "below_p10": 0.115, "above_p90": 0.104, "above_p95": 0.048, "above_p99": 0.007}, "25-35": {"n": 1204, "bias": -0.29, "below_p10": 0.096, "above_p90": 0.086, "above_p95": 0.036, "above_p99": 0.008}, "35-45": {"n": 559, "bias": -0.07, "below_p10": 0.098, "above_p90": 0.091, "above_p95": 0.029, "above_p99": 0.007}, "45+": {"n": 166, "bias": 1.51, "below_p10": 0.151, "above_p90": 0.072, "above_p95": 0.048, "above_p99": 0.006}}, "spreadBands": [{"band": "0-3", "n": 52, "market": 1.89, "sim": 1.9, "actual": 1.52, "simBlow": 0.167, "actBlow": 0.212}, {"band": "3-6", "n": 63, "market": 4.34, "sim": 4.36, "actual": 7.86, "simBlow": 0.189, "actBlow": 0.238}, {"band": "6-9", "n": 51, "market": 7.23, "sim": 7.26, "actual": 8.25, "simBlow": 0.217, "actBlow": 0.275}, {"band": "9-12", "n": 29, "market": 10.33, "sim": 10.37, "actual": 14.97, "simBlow": 0.272, "actBlow": 0.241}, {"band": "12-99", "n": 55, "market": 15.64, "sim": 15.69, "actual": 18.11, "simBlow": 0.391, "actBlow": 0.436}]}}, "train": {"before_v1_1": {"n": 16177, "nGames": 836, "fpMAE": 7.572, "fpRMSE": 9.595, "fpBias": 0.321, "fpMAE_seasonAvg": 8.089, "fpMAE_last10": 8.034, "fpMAE_rateXlast5min": 7.95, "minutesMAE": 4.45, "minutesMAE_last5": 4.999, "below_p10": 0.09, "above_p90": 0.08, "above_p95": 0.034, "above_p99": 0.005, "inside_p10_p90": 0.83, "blowoutSim": 0.217, "blowoutActual": 0.23, "otSim": 0.025, "otActual": 0.041, "marginMAE": 11.15, "paceMAE": 3.37, "tailByTier": {"<15": {"n": 3596, "bias": 0.08, "below_p10": 0.083, "above_p90": 0.1, "above_p95": 0.047, "above_p99": 0.007}, "15-25": {"n": 5909, "bias": 0.24, "below_p10": 0.091, "above_p90": 0.081, "above_p95": 0.035, "above_p99": 0.006}, "25-35": {"n": 4033, "bias": 0.37, "below_p10": 0.094, "above_p90": 0.07, "above_p95": 0.029, "above_p99": 0.004}, "35-45": {"n": 1929, "bias": 0.9, "below_p10": 0.094, "above_p90": 0.069, "above_p95": 0.026, "above_p99": 0.004}, "45+": {"n": 710, "bias": 0.36, "below_p10": 0.089, "above_p90": 0.051, "above_p95": 0.021, "above_p99": 0.003}}, "spreadBands": [{"band": "0-3", "n": 161, "market": 1.82, "sim": 1.7, "actual": 0.98, "simBlow": 0.166, "actBlow": 0.186}, {"band": "3-6", "n": 219, "market": 4.26, "sim": 3.84, "actual": 2.89, "simBlow": 0.178, "actBlow": 0.146}, {"band": "6-9", "n": 190, "market": 7.22, "sim": 6.41, "actual": 7.81, "simBlow": 0.205, "actBlow": 0.226}, {"band": "9-12", "n": 120, "market": 10.13, "sim": 8.91, "actual": 8.43, "simBlow": 0.242, "actBlow": 0.2}, {"band": "12-99", "n": 145, "market": 14.79, "sim": 13, "actual": 15.84, "simBlow": 0.328, "actBlow": 0.428}]}, "after_v1_2": {"n": 16625, "nGames": 836, "fpMAE": 7.521, "fpRMSE": 9.513, "fpBias": 0.194, "fpMAE_seasonAvg": 8.043, "fpMAE_last10": 7.99, "fpMAE_rateXlast5min": 7.909, "minutesMAE": 4.426, "minutesMAE_last5": 5.022, "below_p10": 0.092, "above_p90": 0.088, "above_p95": 0.04, "above_p99": 0.007, "inside_p10_p90": 0.82, "blowoutSim": 0.234, "blowoutActual": 0.23, "otSim": 0.038, "otActual": 0.041, "marginMAE": 11.11, "paceMAE": 3.37, "tailByTier": {"<15": {"n": 3837, "bias": 0.69, "below_p10": 0.083, "above_p90": 0.093, "above_p95": 0.045, "above_p99": 0.008}, "15-25": {"n": 6323, "bias": 0.09, "below_p10": 0.102, "above_p90": 0.095, "above_p95": 0.043, "above_p99": 0.007}, "25-35": {"n": 3993, "bias": -0.1, "below_p10": 0.089, "above_p90": 0.082, "above_p95": 0.038, "above_p99": 0.008}, "35-45": {"n": 1837, "bias": 0.25, "below_p10": 0.084, "above_p90": 0.075, "above_p95": 0.025, "above_p99": 0.004}, "45+": {"n": 635, "bias": -0.07, "below_p10": 0.079, "above_p90": 0.054, "above_p95": 0.025, "above_p99": 0.003}}, "spreadBands": [{"band": "0-3", "n": 161, "market": 1.82, "sim": 1.83, "actual": 0.98, "simBlow": 0.169, "actBlow": 0.186}, {"band": "3-6", "n": 219, "market": 4.26, "sim": 4.28, "actual": 2.89, "simBlow": 0.183, "actBlow": 0.146}, {"band": "6-9", "n": 190, "market": 7.22, "sim": 7.25, "actual": 7.81, "simBlow": 0.218, "actBlow": 0.226}, {"band": "9-12", "n": 120, "market": 10.13, "sim": 10.16, "actual": 8.43, "simBlow": 0.27, "actBlow": 0.2}, {"band": "12-99", "n": 145, "market": 14.79, "sim": 14.83, "actual": 15.84, "simBlow": 0.371, "actBlow": 0.428}]}}}, "round5": {"definition": "v1.2.0 to v1.3.0: spot-starter minutes, with/without fix, questionable starters, garbage-time refit, deep bench garbage minutes, trailing-team bump 0.45 to 0.40. Same train and holdout windows as round3, 1000 sims. marketBlend is not exercised by the backtest (untested).", "train": {"before_v1_2_0": {"fpMAE": 7.566, "fpBias": 0.218, "minutesMAE": 4.484, "under15TierBias": 0.62, "tier35_45Bias": 0.18, "tier45Bias": -0.53, "benchPickFpBias": 1.12, "startersSpread0_3MinBias": -0.54, "startersSpread12MinBias": 0.58, "blowoutSim": 0.222, "blowoutActual": 0.23, "blowout12Sim": 0.363, "blowout12Actual": 0.428, "spotStarters": {"n": 504, "minMAE": 4.93, "minBias": -0.15, "fpMAE": 7.99, "fpBias": 1.01}, "lostTeammate": {"n": 1450, "minMAE": 4.87, "minBias": 0.05, "fpMAE": 8.11, "fpBias": 0.5}}, "after_v1_3_0": {"fpMAE": 7.521, "fpBias": 0.194, "minutesMAE": 4.426, "under15TierBias": 0.69, "tier35_45Bias": 0.25, "tier45Bias": -0.07, "benchPickFpBias": 0.88, "startersSpread0_3MinBias": -0.33, "startersSpread12MinBias": 0.31, "blowoutSim": 0.234, "blowoutActual": 0.23, "blowout12Sim": 0.371, "blowout12Actual": 0.428, "spotStarters": {"n": 504, "minMAE": 4.99, "minBias": 0.04, "fpMAE": 7.96, "fpBias": 1.15}, "lostTeammate": {"n": 1465, "minMAE": 4.66, "minBias": -0.03, "fpMAE": 7.94, "fpBias": 0.43}}}, "holdout": {"before_v1_2_0": {"fpMAE": 7.787, "fpBias": 0.119, "minutesMAE": 4.684, "under15TierBias": 0.21, "tier35_45Bias": -0.33, "tier45Bias": 1.13, "benchPickFpBias": 1.28, "startersSpread0_3MinBias": 0.52, "startersSpread12MinBias": 1.18, "blowoutSim": 0.233, "blowoutActual": 0.284, "blowout12Sim": 0.388, "blowout12Actual": 0.436, "spotStarters": {"n": 203, "minMAE": 5.19, "minBias": 0.82, "fpMAE": 7.51, "fpBias": 0.06}, "lostTeammate": {"n": 552, "minMAE": 5.42, "minBias": 0.18, "fpMAE": 8.7, "fpBias": -0.24}}, "after_v1_3_0": {"fpMAE": 7.76, "fpBias": 0.068, "minutesMAE": 4.673, "under15TierBias": 0.26, "tier35_45Bias": -0.07, "tier45Bias": 1.51, "benchPickFpBias": 0.9, "startersSpread0_3MinBias": 0.62, "startersSpread12MinBias": 0.8, "blowoutSim": 0.244, "blowoutActual": 0.284, "blowout12Sim": 0.391, "blowout12Actual": 0.436, "spotStarters": {"n": 203, "minMAE": 5.54, "minBias": 1.07, "fpMAE": 7.95, "fpBias": 0.25}, "lostTeammate": {"n": 559, "minMAE": 5.33, "minBias": 0.09, "fpMAE": 8.65, "fpBias": -0.29}}}, "starterMinutesByMargin": {"real": [{"m": "0-10", "n": 2298, "all": 1.08, "win": 1.14, "lose": 1.03, "projAll": -0.25}, {"m": "10-20", "n": 1656, "all": -0.8, "win": -0.72, "lose": -0.89, "projAll": -1.27}, {"m": "20-30", "n": 797, "all": -3.47, "win": -3.86, "lose": -3.02, "projAll": -2.46}, {"m": "30-99", "n": 363, "all": -5.2, "win": -5.08, "lose": -5.36, "projAll": -2.4}], "sim_v1_3_0": [{"m": "0-10", "share": 0.435, "all": 1.53, "win": 1.48, "lose": 1.58}, {"m": "10-20", "share": 0.333, "all": -0.04, "win": -0.2, "lose": 0.14}, {"m": "20-30", "share": 0.162, "all": -2.24, "win": -2.57, "lose": -1.85}, {"m": "30+", "share": 0.07, "all": -4.16, "win": -4.77, "lose": -3.4}]}}}/*BT*/;
   var NS = 14; // min pts reb ast stl blk tov tpm fga fta plays onPlays fgm ftm
@@ -4229,7 +4424,8 @@ globalThis.HYPARQUET=HYPARQUET;if(typeof module!=='undefined'&&module.exports)mo
       }
       // Minutes from an uploaded projections file. On 310 Warehouse slates the file's minutes missed by 4.58 against 4.94 for the sim, and by
       // 5.72 against 8.27 where the two disagreed by 6+. The sim's minute targets move extMinW of the way to the file (0.75 tested best).
-      if (nw && +nw.extProj > 0) { m.extProj = +nw.extProj; m.extProjW = nw.extProjW != null && isFinite(+nw.extProjW) ? Math.max(0, Math.min(1, +nw.extProjW)) : P.extProjW; }
+      if (nw && +nw.extProj > 0) { m.extProj = +nw.extProj; m.extProjW = nw.extProjW != null && isFinite(+nw.extProjW) ? Math.max(0, Math.min(1, +nw.extProjW)) : P.extProjW;
+        m.extProjKind = nw.extProjKind === 'all' || nw.extProjKind === 'ifPlays' || nw.extProjKind === 'baseline' ? nw.extProjKind : CFG.file.projKind; }   // how the file number is read: see the level step in run
       if (nw && nw.extMin != null && isFinite(+nw.extMin) && +nw.extMin > 0) {
         var xw_ = nw.extMinW != null && isFinite(+nw.extMinW) ? Math.max(0, Math.min(1, +nw.extMinW)) : P.extMinW, xm_ = Math.min(44, +nw.extMin);
         if (xw_ > 0) { m.simMin0 = m.muAll; m.extMin = xm_; m.muS += xw_ * (xm_ - m.muS); m.muB += xw_ * (xm_ - m.muB); m.muAll += xw_ * (xm_ - m.muAll);
@@ -4346,7 +4542,7 @@ globalThis.HYPARQUET=HYPARQUET;if(typeof module!=='undefined'&&module.exports)mo
         }
       }
       // sim state
-      T.gar = new Uint8Array(n); T.active = new Uint8Array(n); T.isSt = new Uint8Array(n); T.on = new Uint8Array(n); T.stRank = new Uint8Array(n);
+      T.gar = new Uint8Array(n); T.active = new Uint8Array(n); T.isSt = new Uint8Array(n); T.on = new Uint8Array(n); T.stRank = new Uint8Array(n); T.avail = new Uint8Array(n); T.open = new Uint8Array(n);
       T.tgt = f(); T.rem = f(); T.um = f(); T.am = f(); T.sm = f(); T.sc = f(); T.lim = f();
       T.stat = new Float64Array(n * NS); T.five = new Int32Array(5); T.cum = new Float64Array(5);
       T.Aon = 0; T.Oon = 0; T.Don = 0; T.Son = 0; T.Bon = 0; T.pts = 0; T.mask = 0; T.eff = 1; T.effBase = 1; T.segPlays = 0;
@@ -4365,13 +4561,17 @@ globalThis.HYPARQUET=HYPARQUET;if(typeof module!=='undefined'&&module.exports)mo
     function sampleTeam(T) {
       var n = T.nC, nAll = T.n, i, j, k, act = T.active, cnt = 0, mx = T.mxMin, fx = T.fx;
       var NW = T.n;   // row length of the with/without and position tables: the full list, replacements included, whatever n is in this sim
-      for (i = 0; i < nAll; i++) { T.isSt[i] = 0; T.on[i] = 0; T.gar[i] = 0; act[i] = 0; }
+      for (i = 0; i < nAll; i++) { T.isSt[i] = 0; T.on[i] = 0; T.gar[i] = 0; act[i] = 0; T.open[i] = 0; }
       for (i = 0; i < n; i++) { act[i] = rnd() < T.pPlay[i] ? 1 : 0; cnt += act[i]; }
       // Fewer than five available: replacement players take the open spots. A player who is out stays out.
       if (cnt < 5) { for (i = n; i < nAll && cnt < 5; i++) { act[i] = 1; cnt++; } n = nAll; } else if (T.hasLim) n = nAll;
       T.nU = n;
+      // available tonight = drawn in (or a replacement called up). Kept apart from the rotation cut below: a healthy scratch was available.
+      for (i = 0; i < nAll; i++) T.avail[i] = act[i];
       var sc = T.sc;
-      for (i = 0; i < n; i++) sc[i] = act[i] ? T.pStart[i] + 0.12 * gauss() + 0.004 * T.muAll[i] : -99;
+      // Starters are picked among players who can actually open: available, not fixed at 0 minutes, maximum above 0. A player fixed at a full
+      // game has to be on from the first minute, so he starts.
+      for (i = 0; i < n; i++) { sc[i] = act[i] ? T.pStart[i] + 0.12 * gauss() + 0.004 * T.muAll[i] : -99; if (act[i] && (fx[i] === 0 || !(mx[i] > 0))) sc[i] = -99; else if (act[i] && fx[i] >= 48) sc[i] += 50; }
       if (!T.confirmed && P.wowyStart) for (j = 0; j < n; j++) { if (act[j] || T.rec[j] <= 0 || T.muAll[j] < 18 || T.pPlay[j] >= 0.999) continue; for (i = 0; i < n; i++) if (act[i]) { var wb_ = T.wowySt[j * NW + i]; if (wb_ > 0) sc[i] += wb_ * T.rec[j]; } }
       for (k = 0; k < 5; k++) { var b = -1, bs = -98; for (i = 0; i < n; i++) if (!T.isSt[i] && sc[i] > bs) { bs = sc[i]; b = i; } if (b >= 0) T.isSt[b] = 1; }
       for (i = 0; i < n; i++) if (act[i] && !T.isSt[i] && cnt > 8 && rnd() >= T.pRot[i]) { act[i] = 0; cnt--; if (!T.M[i].phantomCut) T.gar[i] = 1; }
@@ -4467,6 +4667,7 @@ globalThis.HYPARQUET=HYPARQUET;if(typeof module!=='undefined'&&module.exports)mo
         }
         if (T.on[i] && seg > 0) s += P.stick;
         if (T.isSt[i]) { if (half < 5) s += 1; else { var c = 9 + 2.2 * T.stRank[i]; if (Math.abs(half - c) < 2.5) s -= 0.35; } }
+        if (seg === 0 && T.isSt[i]) s += 1e4;   // the opening lineup is the starters: anyone who reaches this line is available and has minutes to play
         sc[i] = s;
       }
       // Fixed minutes are exact. A fixed player must be on when he has as many minutes left as the game has, and enough fixed players must be on
@@ -4563,6 +4764,7 @@ globalThis.HYPARQUET=HYPARQUET;if(typeof module!=='undefined'&&module.exports)mo
         if (garb) garbSeen = true; if (garb > 0) nGarbSeg += garb; if (seg === 36) mg36 = mg;
         A.closeLate = H.closeLate = P.closeOver > 0 && !isOT && seg >= 43 && mg <= P.closeMg;
         var ch1 = selectFive(A, seg, garb, isOT), ch2 = selectFive(H, seg, garb, isOT);
+        if (seg === 0) { for (var k0 = 0; k0 < 5; k0++) { A.open[A.five[k0]] = 1; H.open[H.five[k0]] = 1; } }   // who actually opened: the start share is counted from this
         if (seg > 0) subs += (ch1 ? 1 : 0) + (ch2 ? 1 : 0);
         if (record) { A.lineups.set(A.mask, (A.lineups.get(A.mask) || 0) + 1); H.lineups.set(H.mask, (H.lineups.get(H.mask) || 0) + 1); }
         var rbm = P.rubber * (H.pts - A.pts) / 100; A.effS = A.eff * (1 + rbm); H.effS = H.eff * (1 - rbm);
@@ -4593,7 +4795,9 @@ globalThis.HYPARQUET=HYPARQUET;if(typeof module!=='undefined'&&module.exports)mo
       var st = T.stat;
       for (var i = 0; i < T.n; i++) {
         var b = i * NS, R = T.R[i];
-        if (T.isSt[i]) T.startCnt[i]++;
+        if (T.open[i]) T.startCnt[i]++;
+        if (T.avail[i]) R.nAvail++;
+        if (traceOn) { R.op[si] = T.open[i]; R.av[si] = T.avail[i]; }
         var mn = st[b]; if (!(mn > 0)) { R.fp[si] = 0; R.mn[si] = 0; R.sc[si] = 0; if (traceOn) { R.tr.fill(0, si * TN, si * TN + TN); R.fs[si] = 0; } continue; }
         var pts = st[b + 1], reb = st[b + 2], ast = st[b + 3], stl = st[b + 4], blk = st[b + 5];
         var c = (pts >= 10) + (reb >= 10) + (ast >= 10) + (stl >= 10) + (blk >= 10);
@@ -4690,7 +4894,7 @@ globalThis.HYPARQUET=HYPARQUET;if(typeof module!=='undefined'&&module.exports)mo
       rnd = mulberry32((seed * 7919 + gi * 104729 + 12345) | 0); spare = null;
       // main sims
       G.dg = new Float64Array(12); if (traceOn) G.otArr = new Uint8Array(nSims); G.aPts = new Float32Array(nSims); G.hPts = new Float32Array(nSims); G.poss = new Float32Array(nSims); G.nOT = 0; G.nBlow = 0; G.mq = new Float64Array(10);
-      [A, H].forEach(function (T) { T.R = T.M.map(function () { var R_ = { fp: new Float32Array(nSims), mn: new Float32Array(nSims), sc: new Float32Array(nSims), pt: new Float32Array(nSims), sum: new Float64Array(NS), nPlay: 0, dd: 0, td: 0 }; if (traceOn) { R_.tr = new Float32Array(nSims * TN); R_.fs = new Float32Array(nSims); } return R_; }); T.lineups = new Map(); T.startCnt.fill(0); T.diag = new Float64Array(12); T.diag2 = new Float64Array(16); });
+      [A, H].forEach(function (T) { T.R = T.M.map(function () { var R_ = { fp: new Float32Array(nSims), mn: new Float32Array(nSims), sc: new Float32Array(nSims), pt: new Float32Array(nSims), sum: new Float64Array(NS), nPlay: 0, nAvail: 0, dd: 0, td: 0 }; if (traceOn) { R_.op = new Uint8Array(nSims); R_.av = new Uint8Array(nSims); R_.tr = new Float32Array(nSims * TN); R_.fs = new Float32Array(nSims); } return R_; }); T.lineups = new Map(); T.startCnt.fill(0); T.diag = new Float64Array(12); T.diag2 = new Float64Array(16); });
       // ----- market blend: move if-plays median points toward a liquid Kalshi points line (minutes mostly, usage some) -----
       var mkBlend = opts.marketBlend != null ? +opts.marketBlend : P.marketBlend;
       if (mkBlend > 0 && !oracle) {
@@ -4708,7 +4912,7 @@ globalThis.HYPARQUET=HYPARQUET;if(typeof module!=='undefined'&&module.exports)mo
               var cap = 40; if (T.muS[i] * fm > cap) fm = Math.max(1, cap / T.muS[i]);
               T.muS[i] *= fm; T.muB[i] = Math.min(38, T.muB[i] * fm); T.muAll[i] = Math.min(cap, T.muAll[i] * fm); T.plays[i] *= fu; x.f *= fq; x.fm = (x.fm || 1) * fm; x.fu = (x.fu || 1) * fu;
             });
-            [A, H].forEach(function (T) { T.R.forEach(function (R) { R.nPlay = 0; R.dd = 0; R.td = 0; R.sum.fill(0); }); T.lineups = new Map(); T.startCnt.fill(0); T.diag.fill(0); T.diag2.fill(0); });
+            [A, H].forEach(function (T) { T.R.forEach(function (R) { R.nPlay = 0; R.nAvail = 0; R.dd = 0; R.td = 0; R.sum.fill(0); }); T.lineups = new Map(); T.startCnt.fill(0); T.diag.fill(0); T.diag2.fill(0); });
             G.nOT = 0; G.nBlow = 0; G.mq.fill(0);
           }
           mkList.forEach(function (x) { if (x.med0 == null) return; x.m.mkt = { ptsLine: x.line, simMedianBefore: r2(x.med0), target: r2(x.target), minMult: r3(x.fm || 1), usgMult: r3(x.fu || 1) }; x.m.notes.push('market blend ' + mkBlend + ': Kalshi points line ' + x.line + ' vs sim if-plays median ' + r2(x.med0) + ', minutes x' + r3(x.fm || 1) + ', usage x' + r3(x.fu || 1)); });
@@ -4755,13 +4959,26 @@ globalThis.HYPARQUET=HYPARQUET;if(typeof module!=='undefined'&&module.exports)mo
           //   1. Level (only with an uploaded projection): every sim is multiplied by one factor so the mean sits extProjW of the way from the sim
           //      to the file. On 174 Warehouse slates since October 2025 the file missed by 7.43 per player and the sim (with file minutes) by 7.72.
           //      The factor is held to anchorLo .. anchorHi (0.6 .. 1.6); anchor.clipped says when that bound was hit.
+          //      How the file number is read (extProjKind, default file.projKind in src/config.js). a = share of sims he was available, counted
+          //      from the sims, not taken from the listed chance. a0 = the availability of an unlisted, healthy player (news.pPlay.ACTIVE).
+          //        'baseline' the number carries the ordinary risk of a healthy player not playing and nothing more. File side = file x a / a0:
+          //                   unchanged for an unlisted player, cut in proportion for a listed doubt. The default.
+          //        'ifPlays'  the number assumes he plays for certain. File side = file x a.
+          //        'all'      the number already includes his chance of sitting, whatever it is. File side = file.
+          //      One rule at every play chance in each reading: no switch at 90%. Through v2.0.0 the rule was 'all' at 90%+ and
+          //      file x listed chance below it, a 10% jump in the file side at the line.
+          //      Evidence for the default, 174 Warehouse slates, 19,918 player-games the file projects, none listed in doubt: 3.4% of them
+          //      did not play and the sims had them available 97%. Reading the file as all-in for them left the projection at +0.11 against
+          //      results; multiplying by a put it at -0.44. So the file number already includes that ordinary risk. Only 4 player-games in the
+          //      sample were listed in doubt: the proportional cut for a listed doubt is untested.
           //   2. Shape (calShape): the ceiling trim (shapeOutcomes). Outcomes above his median are pulled toward it; the mean follows.
-          if (m.extProj > 0 && m.extProjW > 0 && nDone > 0) {
+          if (m.extProj > 0 && m.extProjW > 0 && nDone > 0 && R.nAvail > 0) {
             var rs_ = 0; for (var qa = 0; qa < nDone; qa++) rs_ += R.fp[qa]; rs_ /= nDone;
-            var xt_ = m.extProj * (m.pPlay < 0.9 ? m.pPlay : 1);   // file number read as if-plays for a player in doubt (same as the lineup builder); untested, the backtest has actives known
-            if (rs_ > 1) { var tg_ = m.extProjW * xt_ + (1 - m.extProjW) * rs_, af0_ = tg_ / rs_, af_ = Math.max(P.anchorLo, Math.min(P.anchorHi, af0_));
+            var pAv_ = R.nAvail / nDone, a0_ = CFG.news.pPlay.ACTIVE, kind_ = m.extProjKind === 'all' || m.extProjKind === 'ifPlays' ? m.extProjKind : 'baseline';
+            var xt_ = kind_ === 'all' ? m.extProj : kind_ === 'ifPlays' ? m.extProj * pAv_ : m.extProj * pAv_ / a0_;
+            if (rs_ / pAv_ > 1) { /* he scores when he is available: the same test at every play chance */ var tg_ = m.extProjW * xt_ + (1 - m.extProjW) * rs_, af0_ = tg_ / rs_, af_ = Math.max(P.anchorLo, Math.min(P.anchorHi, af0_));
               LVL = new Float32Array(nDone); for (qa = 0; qa < nDone; qa++) LVL[qa] = R.fp[qa] * af_; rawMean = rs_;
-              anchor = { target: r2(tg_), file: r2(xt_), w: m.extProjW, factor: af_, clipped: af_ !== af0_ }; lvlMean = rs_ * af_; }
+              anchor = { target: r2(tg_), file: r2(xt_), kind: kind_, pAvail: +pAv_.toFixed(6), pBase: a0_, w: m.extProjW, factor: af_, clipped: af_ !== af0_ }; lvlMean = rs_ * af_; }
           }
           FPA = shapeOutcomes(LVL, R.mn, nDone, P);
           R.cal = FPA;
@@ -4841,7 +5058,8 @@ globalThis.HYPARQUET=HYPARQUET;if(typeof module!=='undefined'&&module.exports)mo
       if (traceOn) {   // tests only: per-sim scores, overtime counts and box lines exactly as simulated, plus the reported outcome array per player
         traceOut.games[G.key] = { away: G.away, home: G.home, aPts: G.aPts.slice(0, nDone), hPts: G.hPts.slice(0, nDone), ot: G.otArr.slice(0, nDone), n: nDone };
         [A, H].forEach(function (T) { for (var ti = 0; ti < T.n; ti++) { var tm_ = T.M[ti], tR = T.R[ti], tid = tm_.phantom ? '~' + T.abbr + ':' + ti : tm_.sp.dkId;
-          traceOut.players[tid] = { team: T.abbr, game: G.key, phantom: !!tm_.phantom, mn: tR.mn.slice(0, nDone), fpSim: tR.fs.slice(0, nDone), box: tR.tr.slice(0, nDone * TN), fp: (tR.cal || tR.fp).slice(0, nDone) }; } });
+          traceOut.players[tid] = { team: T.abbr, game: G.key, phantom: !!tm_.phantom, mn: tR.mn.slice(0, nDone), fpSim: tR.fs.slice(0, nDone), box: tR.tr.slice(0, nDone * TN), fp: (tR.cal || tR.fp).slice(0, nDone), open: tR.op.slice(0, nDone), avail: tR.av.slice(0, nDone) }; } });
+        traceOut.nSims = nDone;
       }
     }
     if (truncated) notes.push('time budget hit: some games ran fewer sims (min ' + simsDone + ')');
@@ -4902,91 +5120,33 @@ globalThis.HYPARQUET=HYPARQUET;if(typeof module!=='undefined'&&module.exports)mo
     }
     return m ? (m | SLOT.UTIL) : 0;
   }
-  function canFill(el, k) {
-    function go(i, used) {
-      if (i === k) return true;
-      var e = el[i] & ~used;
-      while (e) { var b = e & -e; if (go(i + 1, used | b)) return true; e ^= b; }
-      return false;
-    }
-    return go(0, 0);
-  }
-  // Exact max-score legal lineup per sim: dominance pruning, then branch and bound over candidates sorted by score.
-  // Legal = 8 players who fill PG SG SF PF C G F UTIL, salary within the cap, players from at least two games.
-  // Checked against full enumeration in src/test_audit.js (section 7).
+  // Exact max-score legal lineup per sim. The solver itself lives in src/solver.js (one implementation, shared with the contest sim, checked
+  // against full enumeration in src/test_audit.js sections 7 and 11). Legal = 8 players who fill PG SG SF PF C G F UTIL, salary within the cap,
+  // players from at least two games. Every player is a candidate, a zero included: the best legal lineup can need one for his salary or his game.
   function optimalCounts(pool, K, cap, budgetMs, onProgress) {
-    var n = pool.length, counts = new Float64Array(n), solved = 0, t0 = Date.now();
-    var cand = new Int32Array(n), keep = new Int32Array(n);
-    var cf = new Float64Array(n), cs = new Float64Array(n), ce = new Int32Array(n), cg = new Int32Array(n), ci = new Int32Array(n);
-    var P = new Float64Array(n + 1), sufMin = new Float64Array(n + 1);
-    var pick = new Int32Array(8), el = new Int32Array(8), gcnt = {}, best, bestSet = new Int32Array(8), lineMap = new Map();
+    var n = pool.length, counts = new Float64Array(n), solved = 0, t0 = Date.now(), lineMap = new Map(), i;
+    var sal = new Int32Array(n), elig = new Int32Array(n), gIdx = new Int32Array(n), v = new Float64Array(n), gk = {}, ng = 0;
+    for (i = 0; i < n; i++) { sal[i] = pool[i].sal; elig[i] = pool[i].elig; var key = 'g' + pool[i].g; if (gk[key] == null) gk[key] = ng++; gIdx[i] = gk[key]; }
+    var solve = SOLVER.make(n, sal, elig, gIdx, cap);
     for (var s = 0; s < K; s++) {
       if ((s & 63) === 63) {
         if (Date.now() - t0 > budgetMs) break;
         if (onProgress) { try { onProgress(1, 'optimal lineups ' + s + '/' + K); } catch (e) { } }
       }
-      var m = 0, i, j, v;
-      for (i = 0; i < n; i++) { v = pool[i].fp[s]; if (v === v) cand[m++] = i; }   // every player is a candidate, a zero included: the best legal lineup can need one for his salary or his game
-      if (m < 8) continue;
-      // Drop a player when 8+ others score at least as much, cost no more and fit every slot he fits, so that any lineup holding him has a swap
-      // that is no worse. The swap must also keep the lineup on two games: that is safe when the 8 come from two or more games, or all from his own.
-      // (Eight from one other game are not enough: he may be the only way to bring a second game into a lineup of seven from that game.)
-      var mk = 0;
-      for (i = 0; i < m; i++) {
-        var a = pool[cand[i]], fa = a.fp[s], dom = 0, dg = -1, okG = false;
-        for (j = 0; j < m && !(dom >= 8 && okG); j++) {
-          if (j === i) continue;
-          var b = pool[cand[j]], fb = b.fp[s];
-          if ((fb > fa || (fb === fa && j < i)) && b.sal <= a.sal && (b.elig & a.elig) === a.elig) { dom++; if (b.g === a.g || (dg >= 0 && b.g !== dg)) okG = true; if (dg < 0) dg = b.g; }
-        }
-        if (!(dom >= 8 && okG)) keep[mk++] = cand[i];
-      }
-      var order = Array.prototype.slice.call(keep, 0, mk).sort(function (x, y) { return pool[y].fp[s] - pool[x].fp[s]; });
-      for (i = 0; i < mk; i++) { var q = pool[order[i]]; ci[i] = order[i]; cf[i] = q.fp[s]; cs[i] = q.sal; ce[i] = q.elig; cg[i] = q.g; }
-      P[0] = 0; for (i = 0; i < mk; i++) P[i + 1] = P[i] + cf[i];
-      sufMin[mk] = Infinity; for (i = mk - 1; i >= 0; i--) sufMin[i] = Math.min(cs[i], sufMin[i + 1]);
-      best = -1; gcnt = {};
-      var dfs = function (jj, k, sal, fp, ng) {
-        if (k === 8) { if (ng >= 2 && fp > best) { best = fp; for (var t = 0; t < 8; t++) bestSet[t] = pick[t]; } return; }
-        var r = 8 - k;
-        for (var ii = jj; ii <= mk - r; ii++) {
-          if (fp + P[ii + r] - P[ii] <= best) break;
-          if (sal + cs[ii] + (r > 1 ? (r - 1) * sufMin[ii + 1] : 0) > cap) continue;   // r > 1 guard: 0 x Infinity is NaN at the last candidate, which let a lineup over the cap through
-          el[k] = ce[ii];
-          if (!canFill(el, k + 1)) continue;
-          pick[k] = ii;
-          var gg = cg[ii], nw = gcnt[gg] ? 0 : 1; gcnt[gg] = (gcnt[gg] || 0) + 1;
-          dfs(ii + 1, k + 1, sal + cs[ii], fp + cf[ii], ng + nw);
-          gcnt[gg]--;
-        }
-      };
-      dfs(0, 0, 0, 0, 0);
-      if (best >= 0) {
-        var ids = [];
-        for (i = 0; i < 8; i++) { counts[ci[bestSet[i]]]++; ids.push(ci[bestSet[i]]); }
-        ids.sort(function (x, y) { return x - y; });
-        var key = ids.join(',');
-        lineMap.set(key, (lineMap.get(key) || 0) + 1);
+      for (i = 0; i < n; i++) v[i] = pool[i].fp[s];
+      var best = solve(v, null, null);
+      if (best) {
+        var ids = best.slice().sort(function (x, y) { return x - y; });
+        for (i = 0; i < 8; i++) counts[ids[i]]++;
+        var k2 = ids.join(',');
+        lineMap.set(k2, (lineMap.get(k2) || 0) + 1);
         solved++;
       }
     }
     return { counts: counts, solved: solved, lines: lineMap };
   }
-  // Assign 8 pool indices to slots PG SG SF PF C G F UTIL (specific slots first).
-  function slotOrder(pool, idx) {
-    var order = [1, 2, 4, 8, 16, 32, 64, 128], out = new Array(8), used = new Array(idx.length);
-    function go(s) {
-      if (s === 8) return true;
-      for (var j = 0; j < idx.length; j++) {
-        if (used[j] || !(pool[idx[j]].elig & order[s])) continue;
-        used[j] = true; out[s] = idx[j];
-        if (go(s + 1)) return true;
-        used[j] = false;
-      }
-      return false;
-    }
-    return go(0) ? out : idx.slice();
-  }
+  // Seat 8 pool indices in slot order PG SG SF PF C G F UTIL (shared seating in src/solver.js).
+  function slotOrder(pool, idx) { return SOLVER.seat(pool.map(function (p) { return p.elig; }), idx) || idx.slice(); }
   // k-th largest value of a[0..n) (0-based k from the top), in place.
   function kthLargest(a, n, k) {
     var lo = 0, hi = n - 1, want = n - 1 - k;
@@ -5004,9 +5164,12 @@ globalThis.HYPARQUET=HYPARQUET;if(typeof module!=='undefined'&&module.exports)mo
   // Candidate pool = distinct sim-optimal lineups (capped). Every candidate is scored in every sim.
   // Rank = share of sims where the lineup lands in the top 1% of the candidate pool.
   function topLineups(pool, oc, topN, maxCand, onProgress, scoreSims) {
-    var arr = [];
+    var arr = [], lg = { checked: 0, rejected: 0, reasons: {} };
+    // Legality is checked again here, by code that shares nothing with the solver, before a lineup is scored or shown.
+    var vSal = pool.map(function (p) { return p.sal; }), vEl = pool.map(function (p) { return p.elig; }), vG = pool.map(function (p) { return p.g; });
     oc.lines.forEach(function (c, k) {
-      var idx = k.split(',').map(Number), proj = 0, ceil = 0;
+      var idx = k.split(',').map(Number), proj = 0, ceil = 0, ck = SOLVER.check(idx, vSal, vEl, vG, 50000);
+      lg.checked++; if (!ck.ok) { lg.rejected++; lg.reasons[ck.why] = (lg.reasons[ck.why] || 0) + 1; return; }
       idx.forEach(function (pi) { proj += pool[pi].mean || 0; ceil += pool[pi].p90 || 0; });
       arr.push({ k: k, c: c, idx: idx, proj: proj, ceil: ceil });
     });
@@ -5057,7 +5220,7 @@ globalThis.HYPARQUET=HYPARQUET;if(typeof module!=='undefined'&&module.exports)mo
     });
     Object.keys(expo).forEach(function (id) { expo[id] = r3(expo[id] / Math.max(1, top.length)); });
     return {
-      solved: K, scoredSims: KS, distinct: distinct, candidates: C, capped: capped, slots: ['PG', 'SG', 'SF', 'PF', 'C', 'G', 'F', 'UTIL'], lineups: lineups, exposure: expo,
+      solved: K, scoredSims: KS, distinct: distinct, candidates: C, capped: capped, slots: ['PG', 'SG', 'SF', 'PF', 'C', 'G', 'F', 'UTIL'], lineups: lineups, exposure: expo, legality: lg,
       method: 'Candidates are the distinct optimal lineups from each sim' + (capped ? ' (capped at ' + C + ': 60% by projection, 40% by ceiling)' : '') + '. Each candidate is scored in ' + KS + ' sims for the top 1% rate; median, p90 and p99 use all ' + K + ' sims. top1 = share of sims where the lineup is in the top 1% of candidates; winShare = share of sims where it is the single best candidate.'
     };
   }
@@ -5065,7 +5228,7 @@ globalThis.HYPARQUET=HYPARQUET;if(typeof module!=='undefined'&&module.exports)mo
   // What the numbers describe, in one place. Shown in the lab's notes and checked by src/test_audit.js.
   var DISTRIBUTION = 'One outcome array per player: the simulated DraftKings points of every sim, moved to the anchor level when a projections file is loaded (one factor per player), then the ceiling trim (outcomes above his median pulled toward it for players projected 15+; the projection is the mean after the trim). Mean, deviation, floor, ceiling, histogram, boom, bust, value odds, if-plays numbers, correlations, Optimal % and the arrays handed to the contest sim are all computed from that array. ' +
     'The contest sim (lineup builder, contest results) adds one thing on top, on purpose: projection uncertainty. In each contest sim every player gets a drawn "true" projection (weight between sim and file or DK average drawn around the set weight, times a lognormal error, projSd) and his outcome for that sim is scaled to it. For a player anchored to a file the draw is centered on his reported projection. Without a file the center is the Trust in sim blend of the sim and DK average, which is not the Projection column. Those draws widen lineup score ranges in the contest sim only; nothing on the Players tab uses them.';
-  var API = { version: VERSION, params: PARAMS, distribution: DISTRIBUTION, run: run, impact: impact, dkPoints: dkPoints, backtest: BACKTEST, _optimal: optimalCounts, _elig: eligMask };
+  var API = { version: VERSION, params: PARAMS, distribution: DISTRIBUTION, run: run, impact: impact, dkPoints: dkPoints, backtest: BACKTEST, _optimal: optimalCounts, _elig: eligMask, solver: SOLVER };
   root.NBAEngine = API;
   if (typeof module !== 'undefined' && module.exports) module.exports = API;
 })(typeof globalThis !== 'undefined' ? globalThis : (typeof self !== 'undefined' ? self : this));
@@ -5076,10 +5239,12 @@ globalThis.HYPARQUET=HYPARQUET;if(typeof module!=='undefined'&&module.exports)mo
    Method and assumptions: docs/CONTEST.md. */
 (function (root) {
   'use strict';
-  var VERSION = '1.3.0', CAP = 50000;
+  var VERSION = '1.4.1', CAP = 50000;
   var CFG = (typeof module !== 'undefined' && module.exports && typeof require === 'function') ? require('./config.js') : root.NBAConfig;
   if (!CFG || !CFG.contest) throw new Error('NBAConfig missing: load config.js before contest.js');
   var DEF = CFG.contest;   // src/config.js is the one source
+  var SOLVER = (typeof module !== 'undefined' && module.exports && typeof require === 'function') ? require('./solver.js') : root.NBASolver;
+  if (!SOLVER || !SOLVER.make) throw new Error('NBASolver missing: load solver.js before contest.js');
   var SLOTS = ['PG', 'SG', 'SF', 'PF', 'C', 'G', 'F', 'UTIL'], SB = [1, 2, 4, 8, 16, 32, 64, 128];
 
   function mulberry32(seed) {
@@ -5160,68 +5325,10 @@ globalThis.HYPARQUET=HYPARQUET;if(typeof module!=='undefined'&&module.exports)mo
   }
 
   /* ---------------- lineup tools ---------------- */
-  function canFill(el, k) {
-    function go(i, used) { if (i === k) return true; var e = el[i] & ~used; while (e) { var b = e & -e; if (go(i + 1, used | b)) return true; e ^= b; } return false; }
-    return go(0, 0);
-  }
-  function slotOrder(elig, idx) {
-    var out = new Array(8), used = [false, false, false, false, false, false, false, false];
-    function go(s) {
-      if (s === 8) return true;
-      for (var j = 0; j < 8; j++) { if (used[j] || !(elig[idx[j]] & SB[s])) continue; used[j] = true; out[s] = idx[j]; if (go(s + 1)) return true; used[j] = false; }
-      return false;
-    }
-    return go(0) ? out : null;
-  }
-  // Exact max-value legal lineup for values v (>0 to be considered), with forced locks and an exclude mask.
-  function makeSolver(n, sal, elig, gIdx, nGames) {
-    var cand = new Int32Array(n), keep = new Int32Array(n), cf = new Float64Array(n), cs = new Float64Array(n), ce = new Int32Array(n), cg = new Int32Array(n), ci = new Int32Array(n);
-    var Pre = new Float64Array(n + 1), sufMin = new Float64Array(n + 1), pick = new Int32Array(8), el = new Int32Array(8), gcnt = new Int32Array(nGames + 1), bestSet = new Int32Array(8), isLock = new Uint8Array(n);
-    var ordBuf = [];
-    return function solve(v, locks, excl) {
-      var nl = locks ? locks.length : 0, sal0 = 0, fp0 = 0, ng0 = 0, i, j;
-      gcnt.fill(0);
-      for (i = 0; i < nl; i++) { var L = locks[i]; el[i] = elig[L]; sal0 += sal[L]; fp0 += v[L] > 0 ? v[L] : 0; if (!gcnt[gIdx[L]]++) ng0++; isLock[L] = 1; }
-      var res = null;
-      if (nl <= 8 && sal0 <= CAP && canFill(el, nl)) {
-        var r = 8 - nl, m = 0;
-        for (i = 0; i < n; i++) if (v[i] > 0 && !isLock[i] && !(excl && excl[i])) cand[m++] = i;
-        if (m >= r) {
-          var mk = 0;
-          for (i = 0; i < m; i++) {   // drop a player when r+ others score at least as much, cost no more, fit every slot he fits
-            var a = cand[i], fa = v[a], dom = 0;
-            for (j = 0; j < m && dom < r; j++) { if (j === i) continue; var b = cand[j], fb = v[b]; if ((fb > fa || (fb === fa && j < i)) && sal[b] <= sal[a] && (elig[b] & elig[a]) === elig[a]) dom++; }
-            if (dom < r) keep[mk++] = a;
-          }
-          ordBuf.length = mk; for (i = 0; i < mk; i++) ordBuf[i] = keep[i];
-          ordBuf.sort(function (x, y) { return v[y] - v[x]; });
-          for (i = 0; i < mk; i++) { var q = ordBuf[i]; ci[i] = q; cf[i] = v[q]; cs[i] = sal[q]; ce[i] = elig[q]; cg[i] = gIdx[q]; }
-          Pre[0] = 0; for (i = 0; i < mk; i++) Pre[i + 1] = Pre[i] + cf[i];
-          sufMin[mk] = Infinity; for (i = mk - 1; i >= 0; i--) sufMin[i] = Math.min(cs[i], sufMin[i + 1]);
-          var best = -1;
-          var dfs = function (jj, k, s, fp, ng) {
-            if (k === 8) { if (ng >= 2 && fp > best) { best = fp; for (var t = nl; t < 8; t++) bestSet[t] = pick[t]; } return; }
-            var rr = 8 - k;
-            for (var ii = jj; ii <= mk - rr; ii++) {
-              if (fp + Pre[ii + rr] - Pre[ii] <= best) break;
-              if (s + cs[ii] + (rr - 1) * sufMin[ii + 1] > CAP) continue;
-              el[k] = ce[ii];
-              if (!canFill(el, k + 1)) continue;
-              pick[k] = ii;
-              var gg = cg[ii], nw = gcnt[gg] ? 0 : 1; gcnt[gg]++;
-              dfs(ii + 1, k + 1, s + cs[ii], fp + cf[ii], ng + nw);
-              gcnt[gg]--;
-            }
-          };
-          if (r === 0) { if (ng0 >= 2) { best = fp0; } }
-          else dfs(0, nl, sal0, fp0, ng0);
-          if (best >= 0) { res = []; for (i = 0; i < nl; i++) res.push(locks[i]); for (i = nl; i < 8; i++) res.push(ci[bestSet[i]]); }
-        }
-      }
-      for (i = 0; i < nl; i++) isLock[locks[i]] = 0;
-      return res;
-    };
-  }
+  // The exact solver, the seating and the legality check live in src/solver.js: one implementation, shared with the engine.
+  // (Through v1.3.0 this file had its own solver. It still had the two bugs fixed in the engine's copy on 2026-11-28, the pruning rule that
+  // ignored the two-game rule and the salary test that broke at the last candidate, and it skipped players at zero or below.)
+  function slotOrder(elig, idx) { return SOLVER.seat(elig, idx); }
   // Ownership-weighted lineup sampler with DK slot, cap, salary floor and 2-game rules. Fills `out` (8 indices), returns true on success.
   function makeSampler(n, sal, elig, gIdx) {
     var lists = SB.map(function (b) { var a = []; for (var i = 0; i < n; i++) if (elig[i] & b) a.push(i); return Int32Array.from(a); });
@@ -5283,7 +5390,12 @@ globalThis.HYPARQUET=HYPARQUET;if(typeof module!=='undefined'&&module.exports)mo
     for (i = 0; i < n; i++) { var p = PL[i]; sal[i] = p.salary; elig[i] = p.elig; gIdx[i] = p.g | 0; mean[i] = p.mean || 0; fp[i] = p.fp; ix[p.dkId] = i; if (gIdx[i] + 1 > nGames) nGames = gIdx[i] + 1; }
     if (nGames > 255) throw new Error('NBAContest: too many games');
     var S = Math.max(1, Math.min(NS, Math.round(+config.sims || 5000)));
-    var genLo = S < NS ? S : 0, genHi = NS;   // sim-optimal candidates come from sims not scored when possible, else leave-own-sim-out
+    // Three separate sets of engine sims. Scored: 0 .. S, every candidate is ranked on these and the builder picks on them.
+    // Generated: S .. genHi, where sim-optimal candidates come from. Evaluation: the last EV sims, never read while lineups are generated or
+    // picked; the picked lineups are re-scored there, so their numbers can be compared with numbers no selection touched (meta.eval).
+    // EV = min(evalSims, half of the sims not scored); under 100 there is no evaluation batch and the result says so.
+    var evWant = config.evalSims == null ? DEF.evalSims : Math.max(0, Math.round(+config.evalSims || 0)), EV = Math.min(evWant, Math.floor((NS - S) / 2)); if (EV < 100) EV = 0;
+    var genLo = S < NS ? S : 0, genHi = NS - EV;   // sim-optimal candidates come from sims not scored when possible, else leave-own-sim-out
     if (genLo === 0) notes.push('all ' + NS + ' sims are scored, so each sim-optimal candidate skips the sim it was built from (no in-sample bonus)');
 
     // ownership
@@ -5392,7 +5504,16 @@ globalThis.HYPARQUET=HYPARQUET;if(typeof module!=='undefined'&&module.exports)mo
     var vS = new Float64Array(n);
     function loadSim(s1) { if (fac) { var o = s1 * n; for (var q = 0; q < n; q++) vS[q] = fp[q][s1] * fac[o + q]; } else for (var q2 = 0; q2 < n; q2++) vS[q2] = fp[q2][s1]; }
 
-    var sampler = makeSampler(n, sal, elig, gIdx), solve = makeSolver(n, sal, elig, gIdx, nGames), buf = new Int32Array(8);
+    var sampler = makeSampler(n, sal, elig, gIdx), solve = SOLVER.make(n, sal, elig, gIdx, CAP), buf = new Int32Array(8);
+    // Legality gate. Every lineup is checked by NBASolver.check (code that shares nothing with the solver or the sampler) before it is scored
+    // and again before it is returned. A lineup that fails is thrown out, counted and named in meta.legality; it never reaches a score or a CSV.
+    var LG = { checked: 0, rejected: 0, reasons: {} }, lgTmp = [0, 0, 0, 0, 0, 0, 0, 0];
+    function legal(arr, off, opts) {
+      for (var q = 0; q < 8; q++) lgTmp[q] = arr[(off || 0) + q];
+      var ck = SOLVER.check(lgTmp, sal, elig, gIdx, CAP, opts); LG.checked++;
+      if (!ck.ok) { LG.rejected++; LG.reasons[ck.why] = (LG.reasons[ck.why] || 0) + 1; }
+      return ck.ok;
+    }
 
     /* ----- field: ownership-weighted samples, weights fitted so exposure matches ownership ----- */
     prog(0.01, 'building field');
@@ -5423,7 +5544,8 @@ globalThis.HYPARQUET=HYPARQUET;if(typeof module!=='undefined'&&module.exports)mo
     function fillField(dst, cntArr, wts, floor, nL) {
       cntArr.fill(0);
       for (var f = 0; f < nL; f++) {
-        sampleField(wts, floor);
+        var tf_ = 0; do { sampleField(wts, floor); } while (!legal(buf, 0, null) && tf_++ < 200);
+        if (tf_ > 200) throw new Error('NBAContest: the field sampler cannot produce a legal lineup');
         accepted++;
         for (var q = 0; q < 8; q++) { dst[f * 8 + q] = buf[q]; cntArr[buf[q]]++; }
       }
@@ -5436,19 +5558,27 @@ globalThis.HYPARQUET=HYPARQUET;if(typeof module!=='undefined'&&module.exports)mo
     var sharpShare = fc.sharpShare == null ? 0 : Math.max(0, Math.min(0.9, +fc.sharpShare)), sharpNoise = fc.sharpNoise == null ? 0.15 : Math.max(0, +fc.sharpNoise);
     var nSharp = Math.round(F * sharpShare), Fr = F - nSharp, nU = Math.min(nSharp, 250), sharpU = new Int32Array(nU * 8), sharpL = new Int32Array(nSharp * 8), sharpCnt = new Float64Array(n), sAdj = new Float64Array(n).fill(1), vSh = new Float64Array(n), sharpRounds = 0, sharpFail = 0;
     var exclOwn0 = new Uint8Array(n); for (i = 0; i < n; i++) exclOwn0[i] = own[i] > 0 ? 0 : 1;
+    // One sharp lineup into dst at offset o. Returns false, and writes nothing, when no legal lineup comes back.
     function sharpOne(dst, o) {
       for (var g4 = 0; g4 < 20; g4++) {
         for (var q = 0; q < n; q++) vSh[q] = cons[q] * sAdj[q] * Math.exp(sharpNoise * gauss());
         var L = solve(vSh, null, exclOwn0);
-        if (L) { for (q = 0; q < 8; q++) dst[o + q] = L[q]; return true; }
+        if (L && legal(L, 0, null)) { for (q = 0; q < 8; q++) dst[o + q] = L[q]; return true; }
       }
       sharpFail++; return false;
     }
+    // A solve can fail (the players the field owns cannot make a legal lineup). Only solved lineups are kept: they are packed at the front of
+    // sharpU and nUok counts them, so an unfilled slot is never read. (Through v1.4.0 a failed slot stayed in the set as eight zeros, which
+    // is eight copies of player 0. The field gate replaced those entries later, but exposure counts, sharp frequencies, the duplicate fit and
+    // the fresh calibration draws had already used them. Third-pass audit, 2026-11-28.)
+    // If none can be solved there is no sharp part: the whole field comes from the ownership-weighted sampler and the result says so.
+    var sharpAsked = sharpShare, nUok = 0, failEvery = config.debug && +config.debug.sharpFailEvery > 0 ? Math.round(+config.debug.sharpFailEvery) : 0;   // failEvery: test hook
     if (nSharp > 0) {
       for (var sr = 0; sr < 3; sr++) {
-        sharpRounds++; sharpCnt.fill(0);
-        for (var e1 = 0; e1 < nU; e1++) sharpOne(sharpU, e1 * 8);
-        for (e1 = 0; e1 < nSharp; e1++) { var ou = Math.floor(rnd() * nU) * 8; for (k = 0; k < 8; k++) { sharpL[e1 * 8 + k] = sharpU[ou + k]; sharpCnt[sharpU[ou + k]]++; } }
+        sharpRounds++; sharpCnt.fill(0); nUok = 0;
+        for (var e1 = 0; e1 < nU; e1++) { if (failEvery && e1 % failEvery === 0) { sharpFail++; continue; } if (sharpOne(sharpU, nUok * 8)) nUok++; }
+        if (!nUok) break;
+        for (e1 = 0; e1 < nSharp; e1++) { var ou = Math.floor(rnd() * nUok) * 8; for (k = 0; k < 8; k++) { sharpL[e1 * 8 + k] = sharpU[ou + k]; sharpCnt[sharpU[ou + k]]++; } }
         var over = false;
         for (i = 0; i < n; i++) {
           var sx = sharpShare * sharpCnt[i] / nSharp, rx = Fr > 0 ? (own[i] - sx) / (1 - sharpShare) : 0;
@@ -5458,6 +5588,10 @@ globalThis.HYPARQUET=HYPARQUET;if(typeof module!=='undefined'&&module.exports)mo
         if (!over) break;
         prog(0.01, 'sharp field part, round ' + (sr + 2));
       }
+      if (!nUok) {
+        notes.push('sharp field part is off: no legal lineup can be made from the ' + (function () { var z = 0; for (var q = 0; q < n; q++) if (own[q] > 0) z++; return z; })() + ' players with ownership (' + sharpFail + ' solves failed). The whole field is drawn from ownership instead.');
+        sharpShare = 0; nSharp = 0; Fr = F; sharpCnt.fill(0);
+      } else if (nUok < nU) notes.push('sharp field part: ' + nUok + ' of ' + nU + ' sharp lineups solved; sharp entries are drawn from those');
     }
     var ownR = new Float64Array(n); for (i = 0; i < n; i++) ownR[i] = Fr > 0 ? Math.max(0, (own[i] * F - sharpCnt[i]) / Fr) : 0;
     w = Float64Array.from(ownR);
@@ -5475,12 +5609,33 @@ globalThis.HYPARQUET=HYPARQUET;if(typeof module!=='undefined'&&module.exports)mo
       prog(0.01 + 0.07 * rd / maxRounds, 'fitting field to ownership, round ' + (rd + 1));
     }
     if (Fr === 0) fieldCnt.set(sharpCnt);
-    function sampleFresh() {   // one fresh draw from the whole field model (sharp or random) into buf
-      // the represented field's sharp entries are draws from the solved sharp set, so fresh sharp draws come from the same set
-      if (nSharp > 0 && rnd() < sharpShare) { var o = Math.floor(rnd() * nU) * 8; for (var q = 0; q < 8; q++) buf[q] = sharpU[o + q]; return; }
-      sampleField(w, salMin);
+    // One fresh draw from the whole field model (sharp or random) into buf. Always a legal lineup: every draw goes through the legality check and
+    // is redrawn if it fails. Used for the tail calibration set, the field-check lineups and the backtest hook.
+    function sampleFresh() {
+      for (var t9 = 0; t9 < 200; t9++) {
+        // the represented field's sharp entries are draws from the solved sharp set, so fresh sharp draws come from the same set
+        if (nSharp > 0 && nUok > 0 && rnd() < sharpShare) { var o = Math.floor(rnd() * nUok) * 8; for (var q = 0; q < 8; q++) buf[q] = sharpU[o + q]; }
+        else sampleField(w, salMin);
+        if (legal(buf, 0, null)) return;
+      }
+      throw new Error('NBAContest: the field model cannot produce a legal lineup');
     }
     w = wBest;   // fresh field-model draws below use the weights that produced the kept field
+    // The simulated field is scored against every candidate: check each entry. One that fails is redrawn from its own part of the model
+    // (random part from the sampler, sharp part from the solved sharp set).
+    for (var fq = 0; fq < F; fq++) {
+      if (legal(field, fq * 8, null)) continue;
+      var tries_ = 0, okF = false;
+      while (!okF && tries_++ < 200) {
+        if (fq >= Fr && nUok > 0) { var o9 = Math.floor(rnd() * nUok) * 8; for (k = 0; k < 8; k++) buf[k] = sharpU[o9 + k]; } else sampleField(w, salMin);
+        okF = legal(buf, 0, null);
+      }
+      if (!okF) throw new Error('NBAContest: the field model cannot produce a legal lineup');
+      for (k = 0; k < 8; k++) field[fq * 8 + k] = buf[k];
+    }
+    // Every count below is taken from the final field, after that check: exposure, the sharp part's counts and the ownership miss.
+    fieldCnt.fill(0); sharpCnt.fill(0);
+    for (fq = 0; fq < F; fq++) for (k = 0; k < 8; k++) { fieldCnt[field[fq * 8 + k]]++; if (fq >= Fr) sharpCnt[field[fq * 8 + k]]++; }
     var fieldExp = new Float64Array(n); for (i = 0; i < n; i++) fieldExp[i] = fieldCnt[i] / F;
     var fieldErr = { maxAbsOver5: 0, meanAbsOver5: 0, n5: 0, worst: null };
     for (i = 0; i < n; i++) if (own[i] >= 0.05) { var d = Math.abs(fieldExp[i] - own[i]); fieldErr.n5++; fieldErr.meanAbsOver5 += d; if (d > fieldErr.maxAbsOver5) { fieldErr.maxAbsOver5 = d; fieldErr.worst = PL[i].dkId; } }
@@ -5493,7 +5648,7 @@ globalThis.HYPARQUET=HYPARQUET;if(typeof module!=='undefined'&&module.exports)mo
     var dupMap = new Map(), pairs = 0, prodSum = 0, nCal = 0;
     function addCal(arr, nL) { for (var f = 0; f < nL; f++) { var kk = keyOf(arr.subarray(f * 8, f * 8 + 8)), cN = dupMap.get(kk) || 0; pairs += cN; dupMap.set(kk, cN + 1); var lp = 0; for (var q = 0; q < 8; q++) lp += logOwn[arr[f * 8 + q]]; prodSum += Math.exp(lp); nCal++; } }
     addCal(field, Fr);   // random part only; sharp duplicates are counted directly below
-    var sharpFreq = new Map(); for (var e4 = 0; e4 < nSharp; e4++) { var ks = keyOf(sharpL.subarray(e4 * 8, e4 * 8 + 8)); sharpFreq.set(ks, (sharpFreq.get(ks) || 0) + 1 / nSharp); }
+    var sharpFreq = new Map(); for (var e4 = 0; e4 < nSharp; e4++) { var ks = keyOf(field.subarray((Fr + e4) * 8, (Fr + e4) * 8 + 8)); sharpFreq.set(ks, (sharpFreq.get(ks) || 0) + 1 / nSharp); }   // from the sharp entries of the final field
     var calExtra = 0;
     while (pairs < 30 && nCal < 40000 && Fr > 0) { var nb = Math.min(Fr, 40000 - nCal); fillField(tmpF, cntR, w, salMin, nb); addCal(tmpF, nb); calExtra += nb; }
     var kDup = nCal > 1 ? (pairs + (pairs < 5 ? 1 : 0)) / ((nCal * (nCal - 1) / 2) * (prodSum / nCal)) : 0;
@@ -5513,10 +5668,11 @@ globalThis.HYPARQUET=HYPARQUET;if(typeof module!=='undefined'&&module.exports)mo
     var wMean = 0; for (i = 0; i < n; i++) wMean += w[i]; wMean /= n;
     function addCand(arr, srcName, genSim) {
       if (!arr) return false;
+      if (!legal(arr, 0, null)) return false;
       for (var q = 0; q < lockIdx.length; q++) if (arr.indexOf(lockIdx[q]) < 0) return false;
       for (q = 0; q < 8; q++) if (excl[arr[q]]) return false;
       var kk = keyOf(arr); if (cKey.has(kk)) return false;
-      cKey.set(kk, cands.length); cands.push(Array.prototype.slice.call(arr, 0, 8)); cSrc.push(srcName); cGen.push(genSim); srcCount[srcName]++; return true;
+      cKey.set(kk, cands.length); cands.push(Array.prototype.slice.call(arr, 0, 8)); cSrc.push(srcName); cGen.push(genSim); srcCount[srcName] = (srcCount[srcName] || 0) + 1; return true;
     }
     function genSimOpt(locks) { var sg = genLo + Math.floor(rnd() * (genHi - genLo)); loadSim(sg); for (i = 0; i < n; i++) v[i] = vS[i]; return { arr: solve(v, locks, excl), sim: sg }; }
     function genRandom(locks) {
@@ -5533,6 +5689,7 @@ globalThis.HYPARQUET=HYPARQUET;if(typeof module!=='undefined'&&module.exports)mo
     }
     var tgt = [Math.round(poolSize * shSO / shT), Math.round(poolSize * shR / shT)]; tgt.push(Math.max(0, poolSize - tgt[0] - tgt[1]));
     var lk = lockIdx.length ? lockIdx : null, att;
+    if (config.debug && config.debug.inject) config.debug.inject.forEach(function (ids) { addCand((ids || []).map(function (id) { return ix[id] == null ? -1 : ix[id]; }), 'injected', -1); });   // test hook: lineups pushed at the pool go through the same gate
     for (att = 0; srcCount.simOptimal < tgt[0] && att < tgt[0] * 3; att++) { var go = genSimOpt(lk); addCand(go.arr, 'simOptimal', genLo === 0 ? go.sim : -1); if ((att & 127) === 127) prog(0.1 + 0.15 * cands.length / poolSize, 'pool: sim-optimal ' + cands.length); }
     for (att = 0; srcCount.randomized < tgt[1] && att < tgt[1] * 3; att++) { addCand(genRandom(lk), 'randomized', -1); if ((att & 127) === 127) prog(0.1 + 0.15 * cands.length / poolSize, 'pool: randomized ' + cands.length); }
     for (att = 0; srcCount.fieldLike < tgt[2] && att < tgt[2] * 4; att++) addCand(genField(lk), 'fieldLike', -1);
@@ -5560,7 +5717,7 @@ globalThis.HYPARQUET=HYPARQUET;if(typeof module!=='undefined'&&module.exports)mo
     for (i = 0; i < n; i++) if (minCnt[i] > 0 && lockIdx.indexOf(i) < 0) topUp(i, Math.max(25, 3 * minCnt[i]));
 
     /* ----- scoring: every candidate vs the simulated field in each scored sim ----- */
-    var acc = { pay: [], win: [], top1: [], cash: [], pct: [], sum: [], nS: [], D: [], own: [] };
+    var mkAcc = function () { return { pay: [], win: [], top1: [], cash: [], pct: [], sum: [], nS: [], D: [], own: [] }; }, acc = mkAcc(), accE = mkAcc();
     var mTail = Math.max(20, Math.round(F * 0.01)), fsc = new Float64Array(F);
     function fieldScores(s1) {   // field scores in sim s1, ascending; returns per-sim tail threshold u and mean excess beta
       loadSim(s1);
@@ -5573,10 +5730,11 @@ globalThis.HYPARQUET=HYPARQUET;if(typeof module!=='undefined'&&module.exports)mo
     // In each of K sims, take u and the mean excess beta from the simulated field's top 1%, and record B's scores above u as
     // y = (x - u) / beta. Pooled over sims, share(B scores with y' > y) = P(a field entry beats a lineup at u + y*beta).
     // Beyond the top 200 pooled values the survival continues as an exponential with their mean excess.
-    var tailY = null, tailTot = 1, tailT = 0, tailYT = 0, tailE = 1;
+    var tailY = null, tailTot = 1, tailT = 0, tailYT = 0, tailE = 1, dbgCalib = null;
     (function () {
       var K = Math.min(S, 1000), nB = Math.min(5000, F), Bf = new Int32Array(nB * 8), ys = [];
-      for (var b0 = 0; b0 < nB; b0++) { sampleFresh(); for (k = 0; k < 8; k++) Bf[b0 * 8 + k] = buf[k]; }
+      for (var b0 = 0; b0 < nB; b0++) { sampleFresh(); for (k = 0; k < 8; k++) Bf[b0 * 8 + k] = buf[k]; }   // legal by construction: sampleFresh checks every draw
+      if (config.debug) dbgCalib = Array.from(Bf);
       for (s = 0; s < K; s++) {
         var tp = fieldScores(s);
         for (var b1 = 0, o8 = 0; b1 < nB; b1++, o8 += 8) { var x = vS[Bf[o8]] + vS[Bf[o8 + 1]] + vS[Bf[o8 + 2]] + vS[Bf[o8 + 3]] + vS[Bf[o8 + 4]] + vS[Bf[o8 + 5]] + vS[Bf[o8 + 6]] + vS[Bf[o8 + 7]]; if (x >= tp.u) ys.push((x - tp.u) / tp.beta); }
@@ -5595,14 +5753,14 @@ globalThis.HYPARQUET=HYPARQUET;if(typeof module!=='undefined'&&module.exports)mo
     }
     // expected copies in the real field: random part (1 - sharpShare) x k x product of ownership, plus sharp part sharpShare x share of sharp entries on this exact lineup
     function dupesOf(arr) { if (!useDupes) return 0; var lp = 0; for (var q = 0; q < 8; q++) lp += logOwn[arr[q]]; return Nm1 * ((1 - sharpShare) * kDup * Math.exp(lp) + sharpShare * (sharpFreq.get(keyOf(arr)) || 0)); }
-    function scoreRange(c0, c1, pf0, pf1) {
+    function scoreRange(c0, c1, pf0, pf1, sA, sB, acc) {   // candidates c0..c1 on sims sA..sB into the accumulator acc
       var C = c1 - c0; if (C <= 0) return;
       var flat = new Int32Array(C * 8), gen = new Int32Array(C), D = new Float64Array(C);
       var aPay = new Float64Array(C), aWin = new Float64Array(C), aTop = new Float64Array(C), aCash = new Float64Array(C), aPct = new Float64Array(C), aSum = new Float64Array(C), aN = new Float64Array(C);
       for (c = 0; c < C; c++) { var L = cands[c0 + c]; for (k = 0; k < 8; k++) flat[c * 8 + k] = L[k]; gen[c] = cGen[c0 + c]; D[c] = dupesOf(L); }
       var M = pay.paid;
-      for (s = 0; s < S; s++) {
-        if ((s & 255) === 255) prog(pf0 + (pf1 - pf0) * s / S, 'contest sims ' + s + '/' + S);
+      for (s = sA; s < sB; s++) {
+        if ((s & 255) === 255) prog(pf0 + (pf1 - pf0) * (s - sA) / (sB - sA), (sA ? 'evaluation sims ' : 'contest sims ') + (s - sA) + '/' + (sB - sA));
         var tp = fieldScores(s), u = tp.u, beta = tp.beta, o8, tShare = mTail / F;
         for (c = 0; c < C; c++) {
           if (gen[c] === s) continue;
@@ -5629,13 +5787,18 @@ globalThis.HYPARQUET=HYPARQUET;if(typeof module!=='undefined'&&module.exports)mo
     // calibration check: score fresh field-model lineups the same way as candidates. Their mean ROI should sit near -rake.
     var nCheck = pc.fieldCheck === 0 ? 0 : Math.min(F, Math.round(+pc.fieldCheck || 300)), chk0 = cands.length, isChk = function (c3) { return c3 >= chk0 && c3 < chk0 + nCheck; };
     // fresh draws from the field model, not members of the simulated field (a member's own score shapes the tail fit it is ranked by)
-    for (c = 0; c < nCheck; c++) { sampleFresh(); cands.push(Array.prototype.slice.call(buf)); cSrc.push('fieldCheck'); cGen.push(-1); }
+    for (c = 0; c < nCheck; c++) { sampleFresh(); cands.push(Array.prototype.slice.call(buf)); cSrc.push('fieldCheck'); cGen.push(-1); }   // sampleFresh only returns legal lineups
     var tScore = Date.now();
-    scoreRange(0, cands.length, 0.25, 0.9);
+    scoreRange(0, cands.length, 0.25, EV ? 0.82 : 0.9, 0, S, acc);
+    if (EV) scoreRange(0, cands.length, 0.82, 0.9, NS - EV, NS, accE);
     var msScore = Date.now() - tScore;
     function stat(c) {
       var ns = Math.max(1, acc.nS[c]), L = cands[c], os = 0, ss = 0; for (k = 0; k < 8; k++) { os += own[L[k]]; ss += sal[L[k]]; }
       return { roi: acc.pay[c] / ns / fee - 1, win: acc.win[c] / ns, top1: acc.top1[c] / ns, cash: acc.cash[c] / ns, avgPct: 100 * acc.pct[c] / ns, mean: acc.sum[c] / ns, salary: ss, ownSum: os, dupes: acc.D[c] };
+    }
+    function statE(c) {   // the same numbers on the evaluation batch; null when there is none
+      if (!EV) return null; var ns = Math.max(1, accE.nS[c]);
+      return { roi: accE.pay[c] / ns / fee - 1, win: accE.win[c] / ns, top1: accE.top1[c] / ns, cash: accE.cash[c] / ns, avgPct: 100 * accE.pct[c] / ns, mean: accE.sum[c] / ns };
     }
     var ST = [];
     function refreshStats(from) { for (c = from; c < cands.length; c++) ST.push(stat(c)); }
@@ -5706,7 +5869,7 @@ globalThis.HYPARQUET=HYPARQUET;if(typeof module!=='undefined'&&module.exports)mo
       for (var a5 = 0, got5 = 0; got5 < 40 + 6 * defTot && a5 < 4 * (40 + 6 * defTot); a5++) if (addCand(genCombo(shortSet), 'lockedMin', -1)) got5++;
       B.short.forEach(function (pi) { topUp(pi, (cands.filter(function (L) { return L.indexOf(pi) >= 0; }).length) + Math.max(30, 3 * minCnt[pi])); });
       if (cands.length === c0) break;
-      scoreRange(c0, cands.length, 0.92, 0.97); refreshStats(c0); notes.push('min exposure retry ' + (rnd2 + 1) + ': added and scored ' + (cands.length - c0) + ' lineups built around ' + B.short.length + ' short players'); B = build();
+      scoreRange(c0, cands.length, 0.92, 0.96, 0, S, acc); if (EV) scoreRange(c0, cands.length, 0.96, 0.97, NS - EV, NS, accE); refreshStats(c0); notes.push('min exposure retry ' + (rnd2 + 1) + ': added and scored ' + (cands.length - c0) + ' lineups built around ' + B.short.length + ' short players'); B = build();
     }
     B.short.forEach(function (pi) { unmet.push({ dkId: PL[pi].dkId, name: PL[pi].name || null, rule: 'minExp', want: r3(minE[pi]), got: r3(B.cnt[pi] / nOut), note: 'not enough legal pool lineups with him that also satisfy max exposure and uniqueness' }); });
     if (B.chosen.length < nOut) unmet.push({ rule: 'n', want: nOut, got: B.chosen.length, note: 'pool ran out of lineups that satisfy the rules' });
@@ -5715,14 +5878,30 @@ globalThis.HYPARQUET=HYPARQUET;if(typeof module!=='undefined'&&module.exports)mo
     var poolTop = B.eligC.slice(0, 300), outSet = new Map();
     function lineOut(c3) {
       if (outSet.has(c3)) return outSet.get(c3);
-      var L = cands[c3], t = ST[c3], so = slotOrder(elig, L) || L, sc = new Float64Array(S), m = 0;
+      var L = cands[c3], t = ST[c3], te = statE(c3), so = slotOrder(elig, L) || L, sc = new Float64Array(S), m = 0;
       for (s = 0; s < S; s++) { if (cGen[c3] === s) continue; var x = 0; for (k = 0; k < 8; k++) x += fp[L[k]][s] * (fac ? fac[s * n + L[k]] : 1); sc[m++] = x; }
       var srt = sc.subarray(0, m).sort();
       var o = { ids: so.map(function (q) { return PL[q].dkId; }), roi: r4(t.roi), win: r4(t.win), top1: r4(t.top1), cash: r4(t.cash), avgPct: r1(t.avgPct), mean: r1(t.mean), p50: r1(srt[Math.floor(0.5 * (m - 1))] || 0), p90: r1(srt[Math.min(m - 1, Math.floor(0.9 * m))] || 0),
-        salary: t.salary, ownSum: r3(t.ownSum), dupes: Math.round(t.dupes * 100) / 100, source: cSrc[c3] };
+        salary: t.salary, ownSum: r3(t.ownSum), dupes: Math.round(t.dupes * 100) / 100, source: cSrc[c3],
+        oos: te ? { roi: r4(te.roi), win: r4(te.win), top1: r4(te.top1), cash: r4(te.cash), avgPct: r1(te.avgPct), mean: r1(te.mean) } : null };
       outSet.set(c3, o); return o;
     }
-    var lineups = B.chosen.map(lineOut), pool = poolTop.map(lineOut);
+    // last gate before anything is returned: seated in slot order, current locks in, current exclusions out
+    var outOpts = { slots: true, locks: lockIdx, excl: excl }, seatOk = function (c3, o) { var so_ = slotOrder(elig, cands[c3]); return !!so_ && legal(so_, 0, o); };
+    var chosenOk = B.chosen.filter(function (c3) { return seatOk(c3, outOpts); }), lineups = chosenOk.map(lineOut), pool = poolTop.filter(function (c3) { return seatOk(c3, { slots: true }); }).map(lineOut);
+    if (chosenOk.length < B.chosen.length) notes.push((B.chosen.length - chosenOk.length) + ' built lineups failed the legality check and were dropped');
+    // Selection bias. The builder picks the lineups that look best on the scored sims, so their numbers there are flattered (the best of a few
+    // thousand candidates on one sample). The same lineups on the evaluation batch give the unflattered numbers. Control: the fresh field-model
+    // lineups nobody picked, on both sets; their gap is plain batch-to-batch noise.
+    var evalOut = (function () {
+      if (!EV) return { sims: 0, note: 'no separate evaluation batch: ' + (NS - S) + ' sims are left after the ' + S + ' scored; run more sims than contest sims to get one' };
+      var avg = function (list, fn) { var o = { roi: 0, top1: 0, cash: 0, win: 0, mean: 0 }, m_ = Math.max(1, list.length); list.forEach(function (c3) { var t_ = fn(c3); o.roi += t_.roi / m_; o.top1 += t_.top1 / m_; o.cash += t_.cash / m_; o.win += t_.win / m_; o.mean += t_.mean / m_; }); return { roi: r4(o.roi), top1: r4(o.top1), cash: r4(o.cash), win: r4(o.win), mean: r1(o.mean) }; };
+      var inS = function (c3) { return ST[c3]; }, chkL = []; for (var c4 = chk0; c4 < chk0 + nCheck; c4++) chkL.push(c4);
+      var pk = avg(chosenOk, inS), fr = avg(chosenOk, statE), cp = avg(chkL, inS), cf2 = avg(chkL, statE);
+      return { sims: EV, scored: [0, S], generated: [genLo, genHi], batch: [NS - EV, NS], lineups: chosenOk.length, picked: pk, fresh: fr,
+        bias: { roi: r4(pk.roi - fr.roi), top1: r4(pk.top1 - fr.top1), cash: r4(pk.cash - fr.cash), win: r4(pk.win - fr.win), mean: r1(pk.mean - fr.mean) },
+        control: { n: nCheck, picked: cp, fresh: cf2 } };
+    })();
     var poolBestCnt = new Float64Array(n); poolTop.forEach(function (c3) { for (k = 0; k < 8; k++) poolBestCnt[cands[c3][k]]++; });
     var exposure = {}, player = {};
     // contest value with vs without: mean ROI of the 10 best pool lineups (by ROI) with him vs the 10 best without
@@ -5743,15 +5922,16 @@ globalThis.HYPARQUET=HYPARQUET;if(typeof module!=='undefined'&&module.exports)mo
     return {
       meta: { version: VERSION, rebuilt: !!rebuilt, simWeight: simWeight, projSd: projSd, teamRho: config.teamRho == null ? 0 : +config.teamRho, sharpShare: sharpShare, consensus: consSrc, avgPctDirection: 'higher is better: 100 = beat every field entry, 50 = median finish', sims: S, simsAvailable: NS, fieldSize: F, poolSize: cands.length, n: nOut, built: lineups.length, ms: ms, msScore: msScore, seed: seed, objective: objective, notes: notes, unmet: unmet,
         payoutSummary: pay.summary, payouts: { preset: pay.preset, entries: pay.entries, fee: pay.fee, paid: pay.paid, total: Math.round(pay.total), table: pay.table },
-        field: { sharpShare: sharpShare, sharpNoise: sharpNoise, sharpLineups: nSharp, sharpSolved: nU, sharpRounds: sharpRounds, sharpFailed: sharpFail, sharpDistinct: (function () { var m = new Set(); for (var e3 = 0; e3 < nSharp; e3++) m.add(keyOf(sharpL.subarray(e3 * 8, e3 * 8 + 8))); return m.size; })(), rounds: rounds, roundErr: errs, acceptRate: r3(accepted / Math.max(1, tries)), avgSalary: Math.round(fSal), salaryMin: salMin, maxAbsErrOver5: r4(fieldErr.maxAbsOver5), meanAbsErrOver5: r4(fieldErr.meanAbsOver5), worst: fieldErr.worst, ownScale: r4(ownScale), salaryAdjust: salAdj },
+        field: { sharpShare: sharpShare, sharpAsked: sharpAsked, sharpNoise: sharpNoise, sharpLineups: nSharp, sharpSolved: nUok, sharpRounds: sharpRounds, sharpFailed: sharpFail, sharpDistinct: (function () { var m = new Set(); for (var e3 = 0; e3 < nSharp; e3++) m.add(keyOf(field.subarray((Fr + e3) * 8, (Fr + e3) * 8 + 8))); return m.size; })(), rounds: rounds, roundErr: errs, acceptRate: r3(accepted / Math.max(1, tries)), avgSalary: Math.round(fSal), salaryMin: salMin, maxAbsErrOver5: r4(fieldErr.maxAbsOver5), meanAbsErrOver5: r4(fieldErr.meanAbsOver5), worst: fieldErr.worst, ownScale: r4(ownScale), salaryAdjust: salAdj },
         fieldCheck: { n: chk.n, meanRoi: r4(chk.roi), cash: r4(chk.cash), meanScore: r1(chk.mean) },
+        eval: evalOut, legality: { checked: LG.checked, rejected: LG.rejected, reasons: LG.reasons },
         tail: { m: mTail, calibPoints: tailY ? tailY.length : 0, expScale: r4(tailE) },
         dupes: { k: kDup, pairs: pairs, samples: nCal, enabled: useDupes }, sources: srcCount, slots: SLOTS.slice() },
       lineups: lineups, pool: pool, exposure: exposure, player: player,
       debug: config && config.debug ? (function () {   // backtest hook: the fitted field and fresh field-model draws, as dkIds
         var ids = PL.map(function (p) { return p.dkId; }), nf = Math.max(0, +config.debug.fresh || 0), fr = new Int32Array(nf * 8);
         for (var b = 0; b < nf; b++) { sampleFresh(); for (var q = 0; q < 8; q++) fr[b * 8 + q] = buf[q]; }
-        return { ids: ids, field: Array.from(field), fresh: Array.from(fr), own: Array.from(own) };
+        return { ids: ids, field: Array.from(field), fresh: Array.from(fr), calib: dbgCalib, own: Array.from(own) };
       })() : undefined
     };
     }
@@ -5770,7 +5950,7 @@ globalThis.HYPARQUET=HYPARQUET;if(typeof module!=='undefined'&&module.exports)mo
     for (var i = 0; i < PL.length; i++) { var a = PL[i].mn || PL[i].fp, c = 0; for (var s = 0; s < NS; s++) if (a[s] > 0) c++; out[i] = NS ? c / NS : 0; }
     return out;
   }
-  var API = { version: VERSION, defaults: DEF, playRates: playRates, run: run, presets: PRESETS, payouts: function (cc) { var nt = []; var p = buildPayouts(cc || {}, nt); return { summary: p.summary, entries: p.entries, fee: p.fee, paid: p.paid, total: p.total, table: p.table, notes: nt }; },
+  var API = { version: VERSION, defaults: DEF, playRates: playRates, solver: SOLVER, run: run, presets: PRESETS, payouts: function (cc) { var nt = []; var p = buildPayouts(cc || {}, nt); return { summary: p.summary, entries: p.entries, fee: p.fee, paid: p.paid, total: p.total, table: p.table, notes: nt }; },
     _payFns: payFns, _buildPayouts: buildPayouts, _slotOrder: slotOrder, SLOTS: SLOTS };
   root.NBAContest = API;
   if (typeof module !== 'undefined' && module.exports) module.exports = API;
@@ -6669,7 +6849,7 @@ globalThis.HYPARQUET=HYPARQUET;if(typeof module!=='undefined'&&module.exports)mo
     if (sk && all.some(function (l) { return gv(l) != null; })) match = match.map(function (l, i) { return [l, i]; }).sort(function (a, b) { return tsCmp(gv(a[0]), gv(b[0]), sd) || a[1] - b[1]; }).map(function (x) { return x[0]; });
     return { all: all, match: match, shown: match.slice(0, F.top) };
   }
-  function olCSV() { var o = olData(); return [olSlots(o).join(',')].concat(olShown().shown.map(function (l) { return (olSlots(o).join() === SLOTS.join() ? lateSlot(l.ids) : l.ids.slice(0, 8)).map(dkCell).join(','); })).join('\n'); }
+  function olCSV() { var o = olData(), classic = olSlots(o).join() === SLOTS.join(); EXPORT_DROP = { n: 0, why: '' }; return [olSlots(o).join(',')].concat((classic ? legalSlots(olShown().shown, function (l) { return l.ids; }) : olShown().shown.map(function (l) { return l.ids.slice(0, 8); })).map(function (ids) { return ids.map(dkCell).join(','); })).join('\n'); }
   function olNames() { var o = olData(); return [olSlots(o).join('\t')].concat(olShown().shown.map(function (l) { return l.ids.slice(0, 8).map(function (id) { return nameOf(id); }).join('\t'); })).join('\n'); }
   function olCopy() {
     var text = olNames(), done = function (ok) { U.ol.msg = ok ? 'Copied names for ' + olShown().shown.length + ' lineups.' : 'Copy blocked by the browser.'; var m = doc.getElementById('nb-ol-msg'); if (m) m.textContent = U.ol.msg; };
@@ -6726,7 +6906,16 @@ globalThis.HYPARQUET=HYPARQUET;if(typeof module!=='undefined'&&module.exports)mo
   }
   function dkCell(id) { id = String(id); var r = BYID[id]; return csvCell(r && r.name ? r.name + ' (' + id + ')' : id); }
   function ctIds(l) { return (l && Array.isArray(l.ids) ? l.ids : []).slice(0, 8).map(String); }
-  function ctCSV() { var c = ctData(); if (!c) return ''; return [SLOTS.join(',')].concat(c.lineups.map(function (l) { return lateSlot(ctIds(l)).map(dkCell).join(','); })).join('\n'); }
+  // Last gate before a DraftKings upload file: every lineup is checked in the slot order it is written in (NBASolver.checkIds in src/solver.js:
+  // 8 different players, each in a slot he fits, within the cap, two or more games). A lineup that fails is left out and counted.
+  var EXPORT_DROP = { n: 0, why: '' };
+  function legalSlots(list, toIds) {
+    var SV = root.NBASolver, rows = ROWS.map(function (r) { return { id: r.id, salary: r.salary, pos: (r.elig || []).join('/'), gameKey: r.gameKey }; }), out = []; EXPORT_DROP = { n: 0, why: '' };
+    list.forEach(function (l) { var ids = lateSlot(toIds(l)), ck = SV && typeof SV.checkIds === 'function' ? SV.checkIds(ids, rows, CAP, { slots: true }) : { ok: true }; if (ck.ok) out.push(ids); else { EXPORT_DROP.n++; EXPORT_DROP.why = ck.why; } });
+    return out;
+  }
+  function dropNote() { return EXPORT_DROP.n ? ' ' + EXPORT_DROP.n + ' lineup' + (EXPORT_DROP.n === 1 ? '' : 's') + ' left out: failed the legality check (' + EXPORT_DROP.why + ').' : ''; }
+  function ctCSV() { var c = ctData(); if (!c) return ''; return [SLOTS.join(',')].concat(legalSlots(c.lineups, ctIds).map(function (ids) { return ids.map(dkCell).join(','); })).join('\n'); }
   function ctNames() { var c = ctData(); if (!c) return ''; return [SLOTS.join('\t')].concat(c.lineups.map(function (l) { return ctIds(l).map(nameOf).join('\t'); })).join('\n'); }
   function roiF(v) { v = num(v); return v == null ? NA : '<span class="' + (v > 0.0005 ? 'pos' : v < -0.0005 ? 'neg' : '') + '">' + (v > 0 ? '+' : '') + Math.round(v * 100).toLocaleString('en-US') + '%</span>'; }
   function viewContest() {
@@ -6758,7 +6947,7 @@ globalThis.HYPARQUET=HYPARQUET;if(typeof module!=='undefined'&&module.exports)mo
     var avg = function (k) { var t = 0, n = 0; L.forEach(function (l) { var v = num(l[k]); if (v != null) { t += v; n++; } }); return n ? t / n : null; };
     function nf(v) { return num(v) == null ? 'n/a' : (+v).toLocaleString('en-US'); }
     if (un.length) h += '<div class="warnbox" role="alert"><b>Constraints not met (' + un.length + ')</b><ul class="plain">' + un.map(function (x) { return '<li>' + esc(x) + '</li>'; }).join('') + '</ul></div>';
-    h += '<div class="bar ctsum"><span class="num"><b>' + L.length + '</b> built</span><span class="kvs" title="In-model ROI ranks lineups; it is not a forecast. Warehouse backtest, 175 real main-slate GPPs: the builder\'s in-model ROI averaged about 5x what the same lineups returned, and in-model cash and top-1% rates ran 1.2x and 1.6x the realized rates (trust in sim 35%).">avg ROI ' + roiF(avg('roi')) + ' <span class="mk est">in-model</span></span>' + (m.fieldCheck && num(m.fieldCheck.meanRoi) != null && avg('roi') != null ? '<span class="kvs" title="Edge over the field: built average minus the average of field-model lineups scored the same way (' + nf(m.fieldCheck.n) + ' lineups). The relative number is steadier than ROI itself; in the Warehouse backtest the builder beat field-model lineups on cash and top 1% at trust in sim 0 to 35%.">vs field <b class="' + (avg('roi') - m.fieldCheck.meanRoi >= 0 ? 'pos' : 'neg') + '">' + signed((avg('roi') - m.fieldCheck.meanRoi) * 100, 0) + ' ROI pts</b>' + (num(m.fieldCheck.cash) != null && avg('cash') != null ? ', cash ' + signed((avg('cash') - m.fieldCheck.cash) * 100, 1) + ' pts' : '') + '</span>' : '') + '<span class="kvs">win ' + pct(avg('win'), 2) + '</span><span class="kvs">top 1 ' + pct(avg('top1'), 1) + '</span><span class="kvs">cash ' + pct(avg('cash'), 1) + '</span>' +
+    h += '<div class="bar ctsum"><span class="num"><b>' + L.length + '</b> built</span><span class="kvs" title="In-model ROI ranks lineups; it is not a forecast. Warehouse backtest, 175 real main-slate GPPs: the builder\'s in-model ROI averaged about 5x what the same lineups returned, and in-model cash and top-1% rates ran 1.2x and 1.6x the realized rates (trust in sim 35%).">avg ROI ' + roiF(avg('roi')) + ' <span class="mk est">in-model</span></span>' + (m.eval && m.eval.sims && m.eval.fresh ? '<span class="kvs" title="The same lineups on ' + nf(m.eval.sims) + ' sims that were never used to generate or pick them. The first number is flattered: the builder keeps the lineups that looked best on the sims it scored. The gap between the two is that selection bias. Top 1% rate ' + (100 * m.eval.picked.top1).toFixed(1) + '% picked, ' + (100 * m.eval.fresh.top1).toFixed(1) + '% fresh; cash ' + (100 * m.eval.picked.cash).toFixed(1) + '% picked, ' + (100 * m.eval.fresh.cash).toFixed(1) + '% fresh.">fresh sims ' + roiF(m.eval.fresh.roi) + '</span>' : (m.eval && m.eval.sims === 0 ? '<span class="muted" title="' + esc(m.eval.note || '') + '">no fresh-sim check</span>' : '')) + (m.fieldCheck && num(m.fieldCheck.meanRoi) != null && avg('roi') != null ? '<span class="kvs" title="Edge over the field: built average minus the average of field-model lineups scored the same way (' + nf(m.fieldCheck.n) + ' lineups). The relative number is steadier than ROI itself; in the Warehouse backtest the builder beat field-model lineups on cash and top 1% at trust in sim 0 to 35%.">vs field <b class="' + (avg('roi') - m.fieldCheck.meanRoi >= 0 ? 'pos' : 'neg') + '">' + signed((avg('roi') - m.fieldCheck.meanRoi) * 100, 0) + ' ROI pts</b>' + (num(m.fieldCheck.cash) != null && avg('cash') != null ? ', cash ' + signed((avg('cash') - m.fieldCheck.cash) * 100, 1) + ' pts' : '') + '</span>' : '') + '<span class="kvs">win ' + pct(avg('win'), 2) + '</span><span class="kvs">top 1 ' + pct(avg('top1'), 1) + '</span><span class="kvs">cash ' + pct(avg('cash'), 1) + '</span>' +
       '<span class="muted num" title="Field lineups, candidate pool, sims scored, run time">' + nf(m.fieldSize) + ' field, ' + nf(m.poolSize) + ' pool, ' + nf(m.sims) + ' sims' + (num(m.ms) != null ? ', ' + (m.ms / 1000).toFixed(1) + ' s' : '') + '</span>' +
       '<button class="btn primary" data-act="ctcsv"' + (L.length ? '' : ' disabled') + '>Download DK upload CSV</button><span class="note" id="nb-ct-msg" role="status" style="margin:0">' + esc(C.msg || '') + '</span></div>';
     C.msg = '';
@@ -6848,7 +7037,7 @@ globalThis.HYPARQUET=HYPARQUET;if(typeof module!=='undefined'&&module.exports)mo
   }
   function download(name, text) { try { var b = new Blob([text], { type: 'text/csv' }), a = doc.createElement('a'); a.href = URL.createObjectURL(b); a.download = name; doc.body.appendChild(a); a.click(); a.remove(); } catch (e) { if (root.console) console.error(e); } }
   function csvCell(v) { v = v == null ? '' : String(v); return /[",\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v; }
-  function exportLineups() { var o = U.lb.out; if (!o) return; download('nba_lineups_' + (get(S, 'slate.date') || '') + '.csv', [SLOTS.join(',')].concat(o.lineups.map(function (x) { return lateSlot(x.lu.map(function (r) { return r.id; })).map(function (id) { var r = BYID[id] || { name: id, id: id }; return csvCell(r.name + ' (' + r.id + ')'); }).join(','); })).join('\n')); }
+  function exportLineups() { var o = U.lb.out; if (!o) return; download('nba_lineups_' + (get(S, 'slate.date') || '') + '.csv', [SLOTS.join(',')].concat(legalSlots(o.lineups, function (x) { return x.lu.map(function (r) { return r.id; }); }).map(function (ids) { return ids.map(function (id) { var r = BYID[id] || { name: id, id: id }; return csvCell(r.name + ' (' + r.id + ')'); }).join(','); })).join('\n')); if (EXPORT_DROP.n) { U.lb.msg = dropNote().trim(); } }
   function exportTable() {
     var ks = ['id', 'name', 'pos', 'team', 'opp', 'salary', 'status', 'pPlay', 'pStart', 'min', 'minS', 'proj', 'floor', 'ceil', 'opt', 'own', 'ownSrc', 'lev', 'extProj', 'simExt', 'rmin', 'rmax', 'rlock', 'rexcl', 'simPts', 'ptsIfPlays', 'kPts', 'kDiff', 'fpMean', 'p10', 'p25', 'p50', 'p75', 'p90', 'sd', 'value', 'boom', 'bust', 'usg', 'dkAvg', 'delta'];
     download('nba_sim_' + (get(S, 'slate.date') || 'slate') + '.csv', [ks.join(',')].concat(filtered().map(function (r) { return ks.map(function (k) { var v = r[k]; return csvCell(typeof v === 'number' && v % 1 ? +v.toFixed(3) : v); }).join(','); })).join('\n'));
@@ -7009,7 +7198,7 @@ globalThis.HYPARQUET=HYPARQUET;if(typeof module!=='undefined'&&module.exports)mo
       case 'olmode': U.ol.mode = v === 'build' || v === 'contest' ? v : 'pool'; renderMain(); break;
       case 'ctrun': ctRun(false); break;
       case 'ctrebuild': ctRun(true); break;
-      case 'ctcsv': download('dk_upload_contest_' + (get(S, 'slate.date') || 'slate') + '.csv', ctCSV()); break;
+      case 'ctcsv': download('dk_upload_contest_' + (get(S, 'slate.date') || 'slate') + '.csv', ctCSV()); if (EXPORT_DROP.n) { U.ct.msg = dropNote().trim(); renderMain(); } break;
       case 'ctcopy': ctCopy(); break;
       case 'rlock': setRule(v, { lock: !ruleOf(v).lock }); break;
       case 'rexcl': setRule(v, { exclude: !ruleOf(v).exclude }); break;
@@ -7162,7 +7351,7 @@ globalThis.HYPARQUET=HYPARQUET;if(typeof module!=='undefined'&&module.exports)mo
   if (typeof module !== 'undefined' && module.exports) module.exports = NBAUI;
 })(typeof window !== 'undefined' ? window : (typeof globalThis !== 'undefined' ? globalThis : this));
 </script>
-<script>globalThis.__NBA_BUILD__="2026-11-28 15:47 UTC";</script>
+<script>globalThis.__NBA_BUILD__="2026-11-28 19:07 UTC";</script>
 <script>/* NBA DK Sim Lab: controller. Glues NBAData, NBANews, NBAEngine, NBAUI. */
 (function () {
   'use strict';
@@ -7380,8 +7569,8 @@ globalThis.HYPARQUET=HYPARQUET;if(typeof module!=='undefined'&&module.exports)mo
       try {
         if (worker) { try { worker.terminate(); } catch (e) {} if (wPending) { try { wPending(new Error('superseded by a new run')); } catch (e) {} wPending = null; } wq = Promise.resolve(); }
         var cEl = document.getElementById('contest-src');
-        var gEl = document.getElementById('config-src');
-        var code = (gEl ? gEl.textContent + '\n;' : '') + srcEl.textContent + '\n;' + (cEl ? cEl.textContent : '') + '\n;self.onmessage=function(ev){var d=ev.data||{};try{if(d.t==="impact"){var ir=self.NBAEngine.impact(d.input,d.jobs,d.opts,function(p){self.postMessage({t:"p",p:p});});self.postMessage({t:"r",r:ir});return;}if(d.t==="contest"){if(!self.NBAContest||!self.NBAEngine.last){self.postMessage({t:"e",e:"contest sim unavailable: run sims first"});return;}var c=self.NBAContest.run(self.NBAEngine.last,d.config,function(p,l){self.postMessage({t:"p",p:p,l:l});});self.postMessage({t:"r",r:c});return;}var r=self.NBAEngine.run(d.input,d.opts,function(p){self.postMessage({t:"p",p:p});});self.postMessage({t:"r",r:r});}catch(e){self.postMessage({t:"e",e:String(e&&e.stack||e)});}};';
+        var gEl = document.getElementById('config-src'), vEl = document.getElementById('solver-src');
+        var code = (gEl ? gEl.textContent + '\n;' : '') + (vEl ? vEl.textContent + '\n;' : '') + srcEl.textContent + '\n;' + (cEl ? cEl.textContent : '') + '\n;self.onmessage=function(ev){var d=ev.data||{};try{if(d.t==="impact"){var ir=self.NBAEngine.impact(d.input,d.jobs,d.opts,function(p){self.postMessage({t:"p",p:p});});self.postMessage({t:"r",r:ir});return;}if(d.t==="contest"){if(!self.NBAContest||!self.NBAEngine.last){self.postMessage({t:"e",e:"contest sim unavailable: run sims first"});return;}var c=self.NBAContest.run(self.NBAEngine.last,d.config,function(p,l){self.postMessage({t:"p",p:p,l:l});});self.postMessage({t:"r",r:c});return;}var r=self.NBAEngine.run(d.input,d.opts,function(p){self.postMessage({t:"p",p:p});});self.postMessage({t:"r",r:r});}catch(e){self.postMessage({t:"e",e:String(e&&e.stack||e)});}};';
         engineOnMain = false;
         var url = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
         worker = new Worker(url);
